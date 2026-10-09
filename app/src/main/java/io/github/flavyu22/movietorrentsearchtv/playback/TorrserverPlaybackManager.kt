@@ -50,6 +50,14 @@ class TorrserverPlaybackManager(
 ) {
     private val normalizedBaseUrl = TorrserverEndpoint.normalize(baseUrl).orEmpty()
 
+    // Cererea de preload blochează pe server până se descarcă `cacheSize * preloadCache%`,
+    // deci are nevoie de un callTimeout mult mai mare decât cel al apelurilor API scurte.
+    // Derivat din clientul primit, ca să împartă connection pool-ul și dispatcher-ul.
+    private val preloadClient: OkHttpClient = client.newBuilder()
+        .callTimeout(PRELOAD_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PRELOAD_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
     // Extensii media suportate de Torrserver
     private val mediaExtensions = setOf(
         "mp4", "mkv", "avi", "ts", "mov", "m4v",
@@ -108,6 +116,11 @@ class TorrserverPlaybackManager(
     ): PlaybackResult {
         val fallback = PlaybackResult.Fallback(link, title)
         if (normalizedBaseUrl.isBlank() || link.length !in 1..MAX_LINK_LENGTH) return fallback
+        // Limita bugetului extern (`withTimeoutOrNull(RESOLVE_TIMEOUT_MS)` din `resolveStream`).
+        // Warm-up-ul se dimensionează după ce a mai rămas din ea, ca un timeout extern să nu
+        // poată transforma un URL deja valid în fallback.
+        val budgetDeadlineNanos =
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RESOLVE_TIMEOUT_MS)
         val suppliedHash = normalizeInfoHash(fallbackInfoHash) ?: extractInfoHash(link)
         val addBody = JsonObject().apply {
             addProperty("action", "add")
@@ -153,7 +166,7 @@ class TorrserverPlaybackManager(
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return fallback
             } else {
                 val selectedFile = try {
-                    selectLargestMediaFile(JsonParser.parseString(response.body).asJsonObject).also {
+                    selectStreamableMediaFile(JsonParser.parseString(response.body).asJsonObject).also {
                         consecutiveFailures = 0
                     }
                 } catch (_: RuntimeException) {
@@ -166,6 +179,24 @@ class TorrserverPlaybackManager(
                     val streamUrl = "$normalizedBaseUrl/stream/$encodedName" +
                         "?link=$infoHash&index=${selectedFile.id}&play"
                     if (streamUrl.length > MAX_STREAM_URL_LENGTH) return fallback
+                    // La fișierele mari playerul extern face buffering repetat pentru că
+                    // primește URL-ul când în cache-ul serverului sunt zero octeți.
+                    // Warm-up-ul este strict opțional: URL-ul este deja valid aici, deci
+                    // un eșec sau un timeout nu pot degrada rezultatul în fallback. Bugetul
+                    // lui este tăiat și la ce a mai rămas din `RESOLVE_TIMEOUT_MS`, ca
+                    // așteptarea să nu împingă rezolvarea dincolo de timeout-ul extern —
+                    // acolo `withTimeoutOrNull` ar returna null și am pierde URL-ul valid.
+                    val warmupBudgetMs = preloadWarmupBudgetMs(
+                        deadlineNanos = budgetDeadlineNanos,
+                        nowNanos = System.nanoTime(),
+                        capMs = PRELOAD_WARMUP_MS,
+                        marginMs = WARMUP_BUDGET_MARGIN_MS,
+                    )
+                    if (warmupBudgetMs > 0L) {
+                        withTimeoutOrNull(warmupBudgetMs) {
+                            warmServerCache(infoHash, selectedFile.id, encodedName, getBody)
+                        }
+                    }
                     return PlaybackResult.Stream(streamUrl, title)
                 }
             }
@@ -176,9 +207,80 @@ class TorrserverPlaybackManager(
         return fallback
     }
 
-    private fun selectLargestMediaFile(json: JsonObject): SelectedFile? {
+    /**
+     * Încălzește cache-ul Torrserver înainte ca playerul extern să ceară primul octet.
+     *
+     * Torrserver face preload doar la cerere explicită: `GET /stream/<nume>?…&preload`
+     * apelează `torr.Preload`, care descarcă blocant `cacheSize * preloadCache / 100`
+     * octeți din începutul **și** din sfârșitul fișierului. Fără acest pas serverul intră
+     * direct în `tor.Stream()` cu cache-ul gol, iar la fișierele mari — unde bitrate-ul
+     * depășește viteza de download a swarm-ului — playerul face buffering repetat.
+     *
+     * Cererea de preload este lansată separat și nu este anulată de bugetul de aici, ca
+     * serverul să continue umplerea cache-ului chiar dacă noi nu mai așteptăm. Așteptarea
+     * este doar progresivă: se oprește când `preloaded_bytes >= preload_size` sau imediat
+     * când `preload_size` lipsește/este zero (`preloadCache == 0` pe server înseamnă că
+     * `torr.Preload` iese fără să descarce nimic), ca să nu adăugăm latență inutilă.
+     */
+    private suspend fun warmServerCache(
+        infoHash: String,
+        fileIndex: Int,
+        encodedName: String,
+        getBody: String,
+    ) {
+        val preloadUrl = "$normalizedBaseUrl/stream/$encodedName" +
+            "?link=$infoHash&index=$fileIndex&preload"
+        if (preloadUrl.length > MAX_STREAM_URL_LENGTH) return
+        runCatching { startPreload(preloadUrl) }
+
+        for (poll in 0 until MAX_PRELOAD_POLLS) {
+            delay(POLL_INTERVAL_MS)
+            val status = try {
+                val response = executeBounded(jsonPost("$normalizedBaseUrl/torrents", getBody))
+                if (response.code !in 200..299) null
+                else JsonParser.parseString(response.body).asJsonObject
+            } catch (_: IOException) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (status == null) continue
+
+            val target = status.longOrNull("preload_size") ?: 0L
+            if (target <= 0L) return
+            val preloaded = status.longOrNull("preloaded_bytes") ?: 0L
+            if (preloaded >= target) return
+        }
+    }
+
+    /**
+     * Cerere fire-and-forget: propriul `callTimeout` o limitează, nu coroutine-ul apelant,
+     * deci un timeout local nu oprește preload-ul pe server. `/stream` răspunde 401 după ce
+     * preload-ul se termină (fără `play`/`m3u` în query); corpul nu ne interesează, doar
+     * efectul asupra cache-ului.
+     */
+    private fun startPreload(url: String) {
+        preloadClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = Unit
+
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
+
+    /**
+     * Alege fișierul media de redat. Cel mai mare fișier nu este automat și cel mai bun:
+     * într-o arhivă cu mai multe variante (1080p + 4K REMUX) varianta cea mai mare are
+     * bitrate-ul cel mai mare, exact cazul în care Torrserver nu poate ține pasul cu
+     * redarea. Preferăm cel mai mare fișier care rămâne sub [MAX_STREAMABLE_FILE_BYTES];
+     * dacă toate candidatele îl depășesc, alegem cel mai mic (bitrate minim) în loc să
+     * forțăm varianta cea mai grea.
+     */
+    private fun selectStreamableMediaFile(json: JsonObject): SelectedFile? {
         val files = json.getAsJsonArray("file_stats") ?: return null
-        var selected: SelectedFile? = null
+        var bestUnderCap: SelectedFile? = null
+        var smallest: SelectedFile? = null
         for (index in 0 until minOf(files.size(), MAX_FILE_STATS)) {
             val element = files[index]
             if (!element.isJsonObject) continue
@@ -192,14 +294,15 @@ class TorrserverPlaybackManager(
             val size = file.longOrNull("length") ?: 0L
             val extension = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
             if (extension !in mediaExtensions || size <= MIN_MEDIA_FILE_BYTES) continue
-            if (selected == null || size > selected.size) {
-                val name = path.substringAfterLast('/').substringAfterLast('\\')
-                if (name.isNotBlank() && name.length <= MAX_FILE_NAME_LENGTH) {
-                    selected = SelectedFile(id, name, size)
-                }
+            val name = path.substringAfterLast('/').substringAfterLast('\\')
+            if (name.isBlank() || name.length > MAX_FILE_NAME_LENGTH) continue
+            val candidate = SelectedFile(id, name, size)
+            if (size <= MAX_STREAMABLE_FILE_BYTES) {
+                if (bestUnderCap == null || size > bestUnderCap.size) bestUnderCap = candidate
             }
+            if (smallest == null || size < smallest.size) smallest = candidate
         }
-        return selected
+        return bestUnderCap ?: smallest
     }
 
     private fun JsonObject.stringOrNull(name: String): String? = runCatching {
@@ -260,10 +363,18 @@ class TorrserverPlaybackManager(
         val DIRECT_BTIH = Regex("""(?i)btih:([a-f0-9]{40}|[a-z2-7]{32})(?:[&#]|$)""")
         val TERMINAL_HTTP_CODES = setOf(400, 401, 403, 405, 410, 422)
         const val BTIH_PREFIX = "urn:btih:"
-        const val RESOLVE_TIMEOUT_MS = 65_000L
+        const val RESOLVE_TIMEOUT_MS = 95_000L
         const val POLL_INTERVAL_MS = 1_000L
-        const val MAX_METADATA_POLLS = 45
+        const val MAX_METADATA_POLLS = 20
         const val MAX_CONSECUTIVE_FAILURES = 4
+        const val PRELOAD_WARMUP_MS = 30_000L
+
+        // Rezervă pentru diferența dintre măsurarea bugetului și dispatch-ul coroutine-ului,
+        // plus construcția rezultatului: warm-up-ul trebuie să se termine înaintea timeout-ului
+        // extern, nu simultan cu el.
+        const val WARMUP_BUDGET_MARGIN_MS = 2_000L
+        const val MAX_PRELOAD_POLLS = 30
+        const val PRELOAD_CALL_TIMEOUT_SECONDS = 60L
         const val MAX_TITLE_LENGTH = 100
         const val MAX_RESPONSE_BYTES = 2L * 1024L * 1024L
         const val MAX_LINK_LENGTH = 4_096
@@ -272,6 +383,10 @@ class TorrserverPlaybackManager(
         const val MAX_FILE_PATH_LENGTH = 1_024
         const val MAX_FILE_NAME_LENGTH = 255
         const val MIN_MEDIA_FILE_BYTES = 50L * 1024L * 1024L
+
+        // Peste această dimensiune bitrate-ul depășește de regulă ceea ce poate susține un
+        // swarm obișnuit, iar redarea devine un șir de re-bufferizări.
+        const val MAX_STREAMABLE_FILE_BYTES = 25L * 1024L * 1024L * 1024L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .callTimeout(10, TimeUnit.SECONDS)
@@ -292,6 +407,26 @@ class TorrserverPlaybackManager(
         }.getOrNull()
     }
 }
+
+// ─── Buget warm-up — separat ca funcție pură pentru a fi testabilă ─────────────
+/**
+ * Bugetul rămas pentru warm-up-ul de preload, în milisecunde.
+ *
+ * `resolveStream` încadrează toată rezolvarea în `withTimeoutOrNull(RESOLVE_TIMEOUT_MS)`. Un
+ * warm-up dimensionat fix (30 s) se poate suprapune peste o fază de metadate deja lentă — exact
+ * cazul fișierelor mari, cu swarm slab — și ar împinge rezolvarea dincolo de timeout-ul extern,
+ * unde rezultatul devine `Fallback` deși URL-ul de stream era valid.
+ *
+ * [marginMs] acoperă întârzierea dintre măsurare și dispatch, plus construcția rezultatului.
+ * Rezultatul poate fi negativ când bugetul este deja epuizat; apelantul sare atunci peste
+ * warm-up și returnează imediat URL-ul.
+ */
+internal fun preloadWarmupBudgetMs(
+    deadlineNanos: Long,
+    nowNanos: Long,
+    capMs: Long,
+    marginMs: Long,
+): Long = minOf(capMs, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nowNanos) - marginMs)
 
 // ─── Intent helpers — separat de logica Torrserver ────────────────────────────
 object PlaybackIntentHelper {
