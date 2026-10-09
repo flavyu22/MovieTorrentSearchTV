@@ -1,5 +1,57 @@
-# Conservative seed profile. Regenerate it with
-# :benchmark:connectedBenchmarkAndroidTest on a physical device before each release.
-HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate(Landroid/os/Bundle;)V
+# Baseline profile - cold-start -> first frame -> first search -> first scroll.
+#
+# These rules tell ART which app methods to AOT-compile (dex2oat) at install time
+# instead of interpreting / JIT-compiling them on the first runs, which cuts cold
+# start and first-scroll jank on release builds. androidx/Compose ship their own
+# bundled baseline profiles for library code (AGP merges them automatically), so
+# this file only needs to cover the app's own startup-path methods.
+#
+# Hand-derived from the exact JVM descriptors of the compiled classes (javap -s).
+# For best results, regenerate on a physical device before each release:
+#   :benchmark:connectedBenchmarkAndroidTest
+# Entries that stop resolving after a refactor are ignored by ART (no crash, no
+# behavior change), so an out-of-date line is harmless - but regenerate to keep
+# the profile aligned with the real executed startup path.
+
+# -- Application / Activity creation ------------------------------------------
 HSPLio/github/flavyu22/movietorrentsearchtv/MovieTorrentApplication;->onCreate()V
 HSPLio/github/flavyu22/movietorrentsearchtv/MovieTorrentApplication;->newImageLoader(Landroid/content/Context;)Lcoil3/ImageLoader;
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate$lambda$0(Lio/github/flavyu22/movietorrentsearchtv/MainActivity;)Z
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate$lambda$1(Lio/github/flavyu22/movietorrentsearchtv/MainActivity;Landroidx/compose/runtime/Composer;I)Lkotlin/Unit;
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate$lambda$1$1(Landroidx/compose/runtime/State;)Lio/github/flavyu22/movietorrentsearchtv/viewmodel/AppViewModel$AppUiState;
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate$lambda$1$2(Lio/github/flavyu22/movietorrentsearchtv/MainActivity;Landroidx/compose/runtime/State;Landroidx/compose/runtime/Composer;I)Lkotlin/Unit;
+HSPLio/github/flavyu22/movietorrentsearchtv/MainActivity;->onCreate$lambda$1$2$0(Lio/github/flavyu22/movietorrentsearchtv/MainActivity;Landroidx/compose/runtime/State;Landroidx/compose/runtime/Composer;I)Lkotlin/Unit;
+
+# -- Network / API / image client initialization (heavy, runs once at startup) -
+HSPLio/github/flavyu22/movietorrentsearchtv/di/NetworkManager;->getOkHttpClient(Landroid/content/Context;)Lokhttp3/OkHttpClient;
+HSPLio/github/flavyu22/movietorrentsearchtv/di/NetworkManager;->buildOptimizedClient(Landroid/content/Context;)Lokhttp3/OkHttpClient;
+HSPLio/github/flavyu22/movietorrentsearchtv/api/RetrofitClient;->getInstance(Landroid/content/Context;)Lio/github/flavyu22/movietorrentsearchtv/api/MovieApiService;
+
+# -- First Compose frame: theme -> app shell -> nav host -> home screen --------
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/theme/ThemeKt;->MovieTorrentSearchTVTheme(ZZLkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;II)V
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/app/MovieTorrentAppKt;->MovieTorrentApp(Landroidx/compose/ui/Modifier;Lio/github/flavyu22/movietorrentsearchtv/ui/app/MovieTorrentAppState;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/AppViewModel$AppUiState;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/AppViewModel;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+HSPLio/github/flavyu22/movietorrentsearchtv/navigation/AppNavGraphKt;->AppNavGraph(Landroidx/navigation/NavHostController;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/AppViewModel;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;I)V
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/screens/HomeScreenKt;->MovieSearchApp(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/AppViewModel;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/screens/HomeScreenKt;->HomeHeader(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLio/github/flavyu22/movietorrentsearchtv/model/AppStrings;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Landroidx/compose/ui/focus/FocusRequester;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/screens/HomeScreenKt;->MovieGrid(ZLjava/util/List;ZZLjava/lang/String;ZZLjava/lang/Long;ILio/github/flavyu22/movietorrentsearchtv/model/AppStrings;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;II)V
+
+# -- Poster grid: per-card composables run for every visible item during scroll -
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/screens/HomeScreenKt;->NetflixMovieCard(Lio/github/flavyu22/movietorrentsearchtv/model/Movie;Lio/github/flavyu22/movietorrentsearchtv/model/AppStrings;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function0;ZIILandroidx/compose/runtime/Composer;II)V
+HSPLio/github/flavyu22/movietorrentsearchtv/ui/components/CommonComponentsKt;->MoviePosterCard(Ljava/lang/String;Lcoil3/request/ImageRequest;ZLandroidx/compose/ui/Modifier;FZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Landroidx/compose/foundation/interaction/MutableInteractionSource;Lkotlin/jvm/functions/Function0;Landroidx/compose/runtime/Composer;III)V
+
+# -- First catalogue search: ViewModel construction + the movie fetch pipeline --
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;-><init>(Landroid/app/Application;Landroidx/lifecycle/SavedStateHandle;)V
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->loadPopularMovies(IZ)V
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->executeSearch(Z)V
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->fetchMovies(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->fetchYtsMovies(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->raceYtsMirrors(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->fetchYtsFromMirror(Ljava/lang/String;Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->fetchTmdbMovies(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->cacheKey(Lio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel$MovieUiState;)Ljava/lang/String;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->mergeCatalogues(Ljava/util/List;Ljava/util/List;)Ljava/util/List;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->catalogueKey(Lio/github/flavyu22/movietorrentsearchtv/model/Movie;)Ljava/lang/String;
+HSPLio/github/flavyu22/movietorrentsearchtv/viewmodel/MovieViewModel;->mergeDuplicateMovies(Ljava/util/List;)Lio/github/flavyu22/movietorrentsearchtv/model/Movie;
+
+
