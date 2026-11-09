@@ -98,7 +98,7 @@ import io.github.flavyu22.movietorrentsearchtv.ui.components.HorizontalSelection
 import io.github.flavyu22.movietorrentsearchtv.ui.components.MoviePosterCard
 import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixHeaderButton
 import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixPaginationButton
-import io.github.flavyu22.movietorrentsearchtv.ui.components.preferredPosterUrl
+import io.github.flavyu22.movietorrentsearchtv.ui.components.gridPosterUrl
 import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.AboutDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.AlmostBlack
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.Grey
@@ -500,9 +500,12 @@ private fun MovieGrid(
 
                 for (i in preloadStart..preloadEnd) {
                     val movie = movies[i]
-                    val poster = preferredPosterUrl(
-                        movie.largePosterPath,
+                    // Must resolve the exact tier the card requests (see gridPosterUrl): Coil keys
+                    // its memory cache on URL + size, so prefetching a different tier would burn
+                    // bandwidth on artwork the card never displays.
+                    val poster = gridPosterUrl(
                         movie.mediumPosterPath,
+                        movie.largePosterPath,
                         movie.posterPath,
                     ) ?: continue
                     if (!requestedPosters.add(poster)) continue
@@ -586,7 +589,13 @@ private fun MovieGrid(
                 contentPadding = PaddingValues(bottom = 32.dp, top = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                // Ultra-Optimization: Pre-încărcăm itemii pentru scroll fluid
+                // Keep-behind composition (the old `beyondViewportItemCount`, which no longer
+                // exists in Compose Foundation 1.12 — its replacement `LazyLayoutCacheWindow` /
+                // `rememberLazyGridState(cacheWindow = …)` is still @ExperimentalFoundationApi)
+                // is deliberately NOT used: permanently composing offscreen cards is exactly the
+                // kind of speculative work this screen avoids on TV hardware. Offscreen artwork
+                // is warmed instead by the bounded, cancellable prefetch effect above, which
+                // costs bandwidth only and never holds extra composition or layout state.
                 modifier = Modifier.fillMaxSize(),
                 userScrollEnabled = true,
             ) {
@@ -657,7 +666,7 @@ fun NetflixMovieCard(
         posterHeightPx,
     ) {
         ImageRequest.Builder(context)
-            .data(preferredPosterUrl(movie.largePosterPath, movie.mediumPosterPath, movie.posterPath))
+            .data(gridPosterUrl(movie.mediumPosterPath, movie.largePosterPath, movie.posterPath))
             .size(posterWidthPx, posterHeightPx)
             .diskCachePolicy(CachePolicy.ENABLED)
             .memoryCachePolicy(CachePolicy.ENABLED)

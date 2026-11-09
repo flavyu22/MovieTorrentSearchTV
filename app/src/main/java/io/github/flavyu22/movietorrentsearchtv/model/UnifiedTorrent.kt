@@ -60,15 +60,36 @@ data class UnifiedTorrent(
         title.lowercase(Locale.ROOT)
     }
 
-    override fun compareTo(other: UnifiedTorrent): Int =
-        compareValuesBy(
-            this,
-            other,
-            { -it.qualityScore },
-            { -it.seeds },
-            { it.seasonEpisode ?: "ZZZ" },
-            { it.sortTitle }
-        )
+    /**
+     * Lower-cased source name, materialized once per instance. The SOURCE comparator read
+     * `source.lowercase(Locale.ROOT)` on every comparison, allocating a fresh String O(n log n)
+     * times per sort — the exact pattern already removed for [sortTitle].
+     */
+    val sourceSortKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        source.lowercase(Locale.ROOT)
+    }
+
+    private val sortSeasonEpisode: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        seasonEpisode ?: LAST_EPISODE_SORT_KEY
+    }
+
+    override fun compareTo(other: UnifiedTorrent): Int {
+        if (this === other) return 0
+        // Hand-rolled ladder instead of compareValuesBy(this, other, {…}, {…}, {…}, {…}).
+        // That helper takes its keys as `vararg selectors`, so *every* comparison allocated an
+        // Object[] plus four lambda instances. Sorting ~800 aggregated rows runs ~8k comparisons
+        // per refresh, i.e. ~40k throw-away objects per sort and the same again for every source
+        // emission of a multi-source search — pure GC pressure on an entry-level TV.
+        // Ordering is unchanged: a descending key is compared in reverse (both keys are bounded
+        // ints, so reversing cannot overflow the way negation could).
+        var result = other.qualityScore.compareTo(qualityScore)
+        if (result != 0) return result
+        result = other.seeds.compareTo(seeds)
+        if (result != 0) return result
+        result = sortSeasonEpisode.compareTo(other.sortSeasonEpisode)
+        if (result != 0) return result
+        return sortTitle.compareTo(other.sortTitle)
+    }
 
     companion object {
         private val SIZE_PATTERN = Regex(
@@ -188,6 +209,9 @@ data class UnifiedTorrent(
         }
 
         private const val MAX_QUALITY_SCORE_CACHE_ENTRIES = 512
+
+        /** Rows with no season/episode metadata sort after every real episode. */
+        private const val LAST_EPISODE_SORT_KEY = "ZZZ"
 
         private fun normalizeDecimal(value: String): String {
             if (',' !in value) return value

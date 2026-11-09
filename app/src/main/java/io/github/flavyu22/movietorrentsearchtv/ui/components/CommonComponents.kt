@@ -97,6 +97,23 @@ internal fun validatedPosterUrl(value: String?): String? =
 internal fun preferredPosterUrl(vararg candidates: String?): String? =
     candidates.firstNotNullOfOrNull(::validatedPosterUrl)
 
+/**
+ * Poster tier for catalogue grids — pass the candidates in medium → large → small order.
+ *
+ * A grid card decodes artwork into a fixed ~300x450 box (220x330 on low-RAM devices), so the
+ * medium tier is the largest artwork it can ever display. Preferring the large tier made every
+ * card download full-size artwork: YTS publishes an 800x1200 `large_cover_image` next to a
+ * 400x600 `medium_cover_image`, i.e. ~4x the bytes and ~4x the JPEG decode work per card for
+ * pixels the card downsamples away. The large/small fallbacks keep sources that publish no
+ * medium tier (EZTV episode stills) on exactly the artwork they already used.
+ *
+ * Every grid call site must go through this helper: Coil keys its memory cache on the resolved
+ * URL *and* the requested size, so a prefetch that resolves a different tier than the card
+ * downloads artwork the card will never use.
+ */
+internal fun gridPosterUrl(medium: String?, large: String?, small: String?): String? =
+    preferredPosterUrl(medium, large, small)
+
 // ─── Netflix Header Button (Ultra-Pro) ────────────────────────────────────────
 @Composable
 fun NetflixHeaderButton(
@@ -450,6 +467,11 @@ fun TorrserverErrorBanner(message: String, modifier: Modifier = Modifier) {
             color = Color(0xFFFF8A80),
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
+            // The message embeds a raw exception detail ("Torrserver: %s"), so it can be
+            // arbitrarily long. Two lines inside the pane width, then ellipsis - without
+            // this the banner sized itself to the text and ran off the right edge.
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
         )
     }
@@ -473,7 +495,18 @@ fun TorrserverProcessingBanner(message: String, modifier: Modifier = Modifier) {
         ) {
             CircularProgressIndicator(color = SoftBlue, modifier = Modifier.size(18.dp), strokeWidth = 2.5.dp)
             Spacer(Modifier.width(12.dp))
-            Text(message, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            // weight(fill = false) hands the text the space left over after the spinner
+            // instead of letting it measure to its intrinsic width and overflow the pane.
+            // fill = false keeps the banner hugging short labels in every locale.
+            Text(
+                message,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
         }
     }
 }

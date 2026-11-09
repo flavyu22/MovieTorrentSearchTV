@@ -1072,9 +1072,31 @@ class MovieViewModel(
     private fun tmdbLanguage(): String =
         TmdbLocale.fromAppLanguage(appPrefs.getString(APP_LANGUAGE, "EN"))
 
-    private fun todayUtc(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-    }.format(Date())
+    /**
+     * Today's UTC date, formatted once per calendar day.
+     *
+     * [SimpleDateFormat] re-parses its pattern and allocates a calendar plus a
+     * DateFormatSymbols pair on every construction, and this ran once per TMDB catalogue
+     * request. The value can only change at the UTC midnight boundary, so it is memoized on
+     * the day index; the formatter itself is per-thread because SimpleDateFormat is not
+     * thread-safe and catalogue fetches race YTS against TMDB.
+     */
+    private val utcDayFormatter = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+    }
+
+    private val utcTodayCache = java.util.concurrent.atomic.AtomicReference(Pair(-1L, ""))
+
+    private fun todayUtc(): String {
+        val dayIndex = System.currentTimeMillis() / UTC_DAY_MILLIS
+        val cached = utcTodayCache.get()
+        if (cached.first == dayIndex) return cached.second
+        val formatted = utcDayFormatter.get()!!.format(Date())
+        utcTodayCache.set(Pair(dayIndex, formatted))
+        return formatted
+    }
 
     private fun cacheKey(state: MovieUiState): String = listOf(
         CACHE_VERSION,
@@ -1115,9 +1137,16 @@ class MovieViewModel(
         
         // Prioritizăm TMDB pentru postere (calitate și stabilitate HTTPS garantată).
         // Folosim sursa torrent ca fallback pentru titlurile care nu sunt pe TMDB.
-        val finalPoster = tmdbEntry?.largePosterPath ?: tmdbEntry?.mediumPosterPath ?: tmdbEntry?.posterPath
+        val detailPoster = tmdbEntry?.largePosterPath ?: tmdbEntry?.mediumPosterPath ?: tmdbEntry?.posterPath
             ?: torrentEntry?.largePosterPath ?: torrentEntry?.mediumPosterPath ?: torrentEntry?.posterPath
             ?: base.mediumPosterPath
+        // Tierurile rămân separate: înainte toate cele trei câmpuri erau collapse la cel mai mare
+        // URL, ceea ce forța grila să descarce artwork full-size (YTS large_cover_image 800x1200)
+        // pentru un card care decodează doar 300x450. Fallback-ul pe detailPoster păstrează
+        // comportamentul identic pentru sursele fără tier mediu (still-uri EZTV).
+        val gridPoster = tmdbEntry?.mediumPosterPath
+            ?: torrentEntry?.mediumPosterPath
+            ?: detailPoster
 
         return base.copy(
             id = torrentEntry?.id ?: base.id,
@@ -1125,9 +1154,9 @@ class MovieViewModel(
             originalTitle = tmdbEntry?.originalTitle ?: base.originalTitle,
             localizedTitle = tmdbEntry?.localizedTitle ?: base.localizedTitle,
             imdbCode = torrentEntry?.imdbCode ?: base.imdbCode,
-            posterPath = finalPoster,
-            mediumPosterPath = finalPoster,
-            largePosterPath = finalPoster,
+            posterPath = gridPoster,
+            mediumPosterPath = gridPoster,
+            largePosterPath = detailPoster,
             year = base.year ?: tmdbEntry?.year,
             ytTrailerCode = torrentEntry?.ytTrailerCode ?: base.ytTrailerCode,
             genres = tmdbEntry?.genres?.takeIf { it.isNotEmpty() } ?: base.genres,
@@ -1234,8 +1263,11 @@ class MovieViewModel(
             originalTitle = tmdb.originalName,
             localizedTitle = tmdb.name ?: tmdb.originalName,
             imdbCode = null,
-            posterPath = tmdb.posterPath?.let { RemoteHosts.TMDB_POSTER_BASE_URL + it.removePrefix("/") },
-            mediumPosterPath = tmdb.posterPath?.let { RemoteHosts.TMDB_POSTER_BASE_URL + it.removePrefix("/") },
+            posterPath = posterUrl(tmdb.posterPath, RemoteHosts.TMDB_POSTER_GRID_BASE_URL),
+            mediumPosterPath = posterUrl(tmdb.posterPath, RemoteHosts.TMDB_POSTER_GRID_BASE_URL),
+            // The details pane decodes up to MAX_POSTER_DECODE_PX, so it keeps the w500 tier
+            // while the grid is served w342 (see RemoteHosts.TMDB_POSTER_GRID_BASE_URL).
+            largePosterPath = posterUrl(tmdb.posterPath, RemoteHosts.TMDB_POSTER_BASE_URL),
             year = tmdb.firstAirDate?.take(4)?.toIntOrNull(),
             ytTrailerCode = null,
             genres = tmdb.genreIds?.map { genreName(it, isSeries) },
@@ -1244,6 +1276,10 @@ class MovieViewModel(
             isSeries = isSeries,
             tmdbId = tmdb.id
         )
+
+        /** Builds a TMDB artwork URL for the requested size tier. */
+        private fun posterUrl(path: String?, base: String): String? =
+            path?.let { base + it.removePrefix("/") }
 
         fun genreId(genre: String, isSeries: Boolean): Int? = when (genre) {
             "Action" -> if (isSeries) 10759 else 28
@@ -1340,6 +1376,7 @@ class MovieViewModel(
         const val API_CACHE_ENTRIES = 100
         const val PAGE_SIZE = 49
         const val MAX_CATALOGUE_PAGE = 500
+        private const val UTC_DAY_MILLIS = 24L * 60L * 60L * 1_000L
         const val MAX_CATALOGUE_RESPONSE_ITEMS = 100
         const val MAX_SEARCH_QUERY_CHARS = 200
         const val MAX_FILTER_CHARS = 60

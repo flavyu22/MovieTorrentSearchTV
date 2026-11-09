@@ -8,6 +8,18 @@ object RemoteHosts {
     /** Secondary multilingual metadata source; keyless public API. */
     const val WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
     const val TMDB_POSTER_BASE_URL = "https://image.tmdb.org/t/p/w500/"
+
+    /**
+     * Poster tier served to the catalogue grid.
+     *
+     * Grid cards decode artwork into a fixed 300x450 box (220x330 on low-RAM devices), so the
+     * w500 tier the grid used to request carried ~2.2x the bytes and ~2.2x the JPEG
+     * entropy-decoding work for pixels the card immediately throws away. w342 (342x513) still
+     * covers the decode box, and bytes over the wire are the dominant cost of populating a grid
+     * page on a TV. [TMDB_POSTER_BASE_URL] (w500) stays reserved for the details pane, which
+     * decodes up to `MAX_POSTER_DECODE_PX`.
+     */
+    const val TMDB_POSTER_GRID_BASE_URL = "https://image.tmdb.org/t/p/w342/"
     const val PIRATE_BAY_SITE_URL = "https://thepiratebay.org"
     const val PIRATE_BAY_API_URL = "https://apibay.org"
     const val EZTV_SITE_URL = "https://eztvx.to"

@@ -19,9 +19,32 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToLong
 
+/**
+ * Bounded memo for [normalizeQualityLabel].
+ *
+ * The details-screen filter pass classifies the quality label of *every* accumulated row on
+ * *every* emission of a multi-source search, and each classification runs up to six regex
+ * scans. Quality labels are drawn from a handful of values ("1080p", "720p x265 HDR", …) that
+ * repeat across every provider, so the second and later emissions of the same search now
+ * resolve to map hits instead of re-scanning ~800 rows.
+ */
+private val QUALITY_LABEL_CACHE = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+private const val MAX_QUALITY_LABEL_CACHE_ENTRIES = 512
+
+/**
+ * [extractQuality] funnels whole torrent titles through [normalizeQualityLabel] too. Those are
+ * unique per row, so memoizing them would only churn the map (a `clear()` per insert once full)
+ * while never producing a hit. Only label-sized inputs are cached.
+ */
+private const val MAX_CACHEABLE_QUALITY_LABEL_LENGTH = 48
+
 fun normalizeQualityLabel(quality: String?): String {
     val value = quality.orEmpty()
-    return when {
+    if (value.isEmpty()) return "Unknown"
+    val cacheable = value.length <= MAX_CACHEABLE_QUALITY_LABEL_LENGTH
+    if (cacheable) QUALITY_LABEL_CACHE[value]?.let { return it }
+    val label = when {
         CAM_PATTERN.containsMatchIn(value) -> "CAM"
         EIGHT_K_PATTERN.containsMatchIn(value) -> "4320p"
         FOUR_K_PATTERN.containsMatchIn(value) -> "2160p"
@@ -30,6 +53,11 @@ fun normalizeQualityLabel(quality: String?): String {
         SD_PATTERN.containsMatchIn(value) -> "480p"
         else -> "Unknown"
     }
+    if (cacheable) {
+        if (QUALITY_LABEL_CACHE.size >= MAX_QUALITY_LABEL_CACHE_ENTRIES) QUALITY_LABEL_CACHE.clear()
+        QUALITY_LABEL_CACHE[value] = label
+    }
+    return label
 }
 
 fun extractQuality(title: String): String {

@@ -418,12 +418,16 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         rawResults.value = emptyList()
     }
 
+    /**
+     * Picks the winner among rows that share an info-hash.
+     *
+     * The comparator lives in the companion object: it used to be rebuilt here, i.e. once per
+     * duplicate row encountered while merging a source batch, and each `compareBy(…).thenBy(…)`
+     * level allocated an array on every comparison (see [TorrentResultFilter] for the same
+     * `vararg selectors` pattern).
+     */
     private fun preferredTorrent(duplicates: List<UnifiedTorrent>): UnifiedTorrent? =
-        duplicates.maxWithOrNull(
-            compareBy<UnifiedTorrent> { it.source.equals("YTS", ignoreCase = true) }
-                .thenBy { it.seeds }
-                .thenBy { it.qualityScore }
-        )
+        duplicates.maxWithOrNull(DUPLICATE_PREFERENCE)
 
     /**
      * Thin Android-aware wrapper around [TorrentResultFilter]: it resolves the app
@@ -482,6 +486,15 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         if (flows.size == 1) flows.first() else merge(*flows.toTypedArray())
 
     private companion object {
+        val DUPLICATE_PREFERENCE: Comparator<UnifiedTorrent> = Comparator { first, second ->
+            val byYts = first.source.equals("YTS", ignoreCase = true)
+                .compareTo(second.source.equals("YTS", ignoreCase = true))
+            if (byYts != 0) return@Comparator byYts
+            val bySeeds = first.seeds.compareTo(second.seeds)
+            if (bySeeds != 0) return@Comparator bySeeds
+            first.qualityScore.compareTo(second.qualityScore)
+        }
+
         const val TAG = "AggregatedTorrentVM"
         const val APP_PREFS = "app_prefs"
         const val APP_LANGUAGE = "app_language"

@@ -4,7 +4,6 @@ import io.github.flavyu22.movietorrentsearchtv.data.scraper.normalizeQualityLabe
 import io.github.flavyu22.movietorrentsearchtv.model.UnifiedTorrent
 import io.github.flavyu22.movietorrentsearchtv.util.TorrentMatcher
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AggregatedTorrentViewModel.SortOption
-import java.util.Locale
 
 /**
  * Outcome of one filter/sort pass over the accumulated source rows.
@@ -49,53 +48,110 @@ internal object TorrentResultFilter {
         // each call would otherwise re-read the preference. One read per pass is
         // sufficient because the pass itself is atomic with respect to a single emission.
         val language = if (languageFilter) appLanguage else ""
-        val languageFiltered = if (languageFilter) {
-            baseResults.filter { TorrentMatcher.matchesAppLanguage(it.title, language) }
+
+        // One traversal instead of three. The language filter, the series flag and the quality
+        // label of every surviving row are all derived from the same list, and they used to be
+        // three separate passes (`filter`, `any`, then `map` for the chip list). The quality
+        // label was additionally classified *twice* per row — once by the quality filter and
+        // once by the chip list — and each classification runs up to six regex scans. With ~800
+        // aggregated rows and one pass per source emission, that dominated the details screen's
+        // streaming updates.
+        val rows = ArrayList<UnifiedTorrent>(baseResults.size)
+        val labels = ArrayList<String>(baseResults.size)
+        var seriesMode = false
+        for (torrent in baseResults) {
+            if (languageFilter && !TorrentMatcher.matchesAppLanguage(torrent.title, language)) continue
+            rows += torrent
+            labels += normalizeQualityLabel(torrent.quality)
+            if (torrent.isSeries) seriesMode = true
+        }
+
+        val filtered: List<UnifiedTorrent> = if (targetQuality == "All") {
+            rows
         } else {
-            baseResults
+            val matching = ArrayList<UnifiedTorrent>(rows.size)
+            for (index in rows.indices) {
+                if (labels[index].equals(targetQuality, ignoreCase = true)) matching += rows[index]
+            }
+            matching
         }
-        val filtered = if (targetQuality == "All") languageFiltered else {
-            languageFiltered.filter { normalizeQualityLabel(it.quality).equals(targetQuality, ignoreCase = true) }
-        }
-        val seriesMode = languageFiltered.any(UnifiedTorrent::isSeries)
+
         val sorted = when (sort) {
-            SortOption.QUALITY_DESC -> if (seriesMode) {
-                filtered.sortedWith(
-                    compareBy<UnifiedTorrent> { it.seasonEpisode ?: "ZZZ" }
-                        .thenByDescending { it.qualityScore }
-                        .thenByDescending { it.seeds }
-                )
-            } else filtered.sorted()
+            SortOption.QUALITY_DESC ->
+                if (seriesMode) filtered.sortedWith(QUALITY_SERIES_COMPARATOR) else filtered.sorted()
 
             SortOption.SEEDS_DESC -> filtered.sortedWith(
-                compareBy<UnifiedTorrent> { if (seriesMode) it.seasonEpisode ?: "ZZZ" else "" }
-                    .thenByDescending { it.seeds }
-                    .thenByDescending { it.qualityScore }
+                if (seriesMode) SEEDS_SERIES_COMPARATOR else SEEDS_COMPARATOR
             )
 
-            SortOption.SIZE_ASC -> filtered.sortedWith(
-                compareBy<UnifiedTorrent> { it.sizeInBytes.takeIf { size -> size > 0L } ?: Long.MAX_VALUE }
-                    .thenByDescending { it.qualityScore }
-                    .thenByDescending { it.seeds }
-            )
+            SortOption.SIZE_ASC -> filtered.sortedWith(SIZE_COMPARATOR)
 
-            SortOption.DATE_DESC -> filtered.sortedWith(
-                compareByDescending<UnifiedTorrent> { it.uploadTimeMillis }
-                    .thenByDescending { it.qualityScore }
-                    .thenByDescending { it.seeds }
-            )
+            SortOption.DATE_DESC -> filtered.sortedWith(DATE_COMPARATOR)
 
-            SortOption.SOURCE -> filtered.sortedWith(
-                compareBy<UnifiedTorrent> { it.source.lowercase(Locale.ROOT) }
-                    .thenByDescending { it.qualityScore }
-                    .thenByDescending { it.seeds }
-            )
+            SortOption.SOURCE -> filtered.sortedWith(SOURCE_COMPARATOR)
         }
-        val qualities = languageFiltered.asSequence()
-            .map { normalizeQualityLabel(it.quality) }
-            .distinct()
-            .sortedByDescending(UnifiedTorrent::qualityScoreFor)
-            .toList()
-        return FilteredTorrentResults(sorted, languageFiltered.size, listOf("All") + qualities)
+        // `labels` already holds one normalized label per surviving row, so the chip list is a
+        // de-duplication of that pass rather than a second classification of the whole list.
+        val qualities = labels.distinct().sortedByDescending(UnifiedTorrent::qualityScoreFor)
+        return FilteredTorrentResults(sorted, rows.size, listOf("All") + qualities)
     }
+
+    // ─── Precompiled, allocation-free comparators ─────────────────────────────────────────
+    //
+    // `compareBy { … }.thenByDescending { … }` reads as free, but every level's `compare` ends
+    // up in `compareValuesBy(a, b, selector)`, whose `vararg selectors` parameter allocates a
+    // fresh Object[] on *each* comparison. A three-level chain therefore allocated three arrays
+    // per comparison — ~24k throw-away arrays for a single 800-row sort, repeated on every
+    // emission of a multi-source search and on every filter/sort change. The ladders below
+    // compare the (already memoized) keys directly and allocate nothing.
+    //
+    // Rows without season/episode metadata sort last, matching the previous `"ZZZ"` sentinel.
+    private const val LAST_EPISODE_KEY = "ZZZ"
+
+    /** Descending quality score, then descending seeds — the shared tail of most orders. */
+    private fun compareQualityThenSeeds(first: UnifiedTorrent, second: UnifiedTorrent): Int {
+        val byQuality = second.qualityScore.compareTo(first.qualityScore)
+        return if (byQuality != 0) byQuality else second.seeds.compareTo(first.seeds)
+    }
+
+    private val QUALITY_SERIES_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        val byEpisode = (first.seasonEpisode ?: LAST_EPISODE_KEY)
+            .compareTo(second.seasonEpisode ?: LAST_EPISODE_KEY)
+        if (byEpisode != 0) byEpisode else compareQualityThenSeeds(first, second)
+    }
+
+    private val SEEDS_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        val bySeeds = second.seeds.compareTo(first.seeds)
+        if (bySeeds != 0) bySeeds else second.qualityScore.compareTo(first.qualityScore)
+    }
+
+    private val SEEDS_SERIES_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        val byEpisode = (first.seasonEpisode ?: LAST_EPISODE_KEY)
+            .compareTo(second.seasonEpisode ?: LAST_EPISODE_KEY)
+        if (byEpisode != 0) byEpisode else SEEDS_COMPARATOR.compare(first, second)
+    }
+
+    private val SIZE_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        val bySize = sizeSortKey(first).compareTo(sizeSortKey(second))
+        if (bySize != 0) bySize else compareQualityThenSeeds(first, second)
+    }
+
+    private val DATE_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        val byDate = second.uploadTimeMillis.compareTo(first.uploadTimeMillis)
+        if (byDate != 0) byDate else compareQualityThenSeeds(first, second)
+    }
+
+    private val SOURCE_COMPARATOR = Comparator { first: UnifiedTorrent, second: UnifiedTorrent ->
+        // `sourceSortKey` is memoized per instance; the previous `source.lowercase(Locale.ROOT)`
+        // selector allocated a String on every comparison instead.
+        val bySource = first.sourceSortKey.compareTo(second.sourceSortKey)
+        if (bySource != 0) bySource else compareQualityThenSeeds(first, second)
+    }
+
+    /** Unparsable sizes sort last, exactly as the previous `?: Long.MAX_VALUE` fallback did. */
+    private fun sizeSortKey(torrent: UnifiedTorrent): Long {
+        val size = torrent.sizeInBytes
+        return if (size > 0L) size else Long.MAX_VALUE
+    }
+
 }

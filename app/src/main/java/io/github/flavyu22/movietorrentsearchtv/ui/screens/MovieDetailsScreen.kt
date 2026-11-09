@@ -8,7 +8,6 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.SnapPosition
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
@@ -39,9 +38,12 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -89,7 +91,6 @@ import io.github.flavyu22.movietorrentsearchtv.ui.theme.SoftBlue
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AggregatedTorrentViewModel
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.MovieViewModel
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 // Hero poster decode bounds. The detail pane renders at most 200dp of artwork, so these
 // only need to bracket the density range a TV panel can realistically report: the lower
@@ -138,6 +139,7 @@ private fun formatUploadDay(millis: Long): String? {
     return runCatching { UploadDayFormat.get()!!.format(Date(millis)) }.getOrNull()
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun MovieDetailsScreen(
     movie: Movie,
@@ -155,7 +157,7 @@ fun MovieDetailsScreen(
     val isFavorite = movie.id in favoriteMovieIds
 
     // ── State ────────────────────────────────────────────────────────────────
-    var isProcessingTorrserver by remember { mutableStateOf(false) }
+    var isProcessingTorrserver by remember { mutableStateOf(value = false) }
     var torrserverError by remember { mutableStateOf<String?>(null) }
     var playbackJob by remember(movie.id) { mutableStateOf<Job?>(null) }
     var playbackGeneration by remember(movie.id) { mutableIntStateOf(0) }
@@ -166,7 +168,7 @@ fun MovieDetailsScreen(
     // True while the first torrent row still owes this screen an initial focus request.
     // Cleared only once `requestFocus()` actually succeeded, so a failed attempt (the row was
     // not composed yet) is retried instead of being consumed.
-    var pendingFirstRowFocus by remember(movie.id) { mutableStateOf(true) }
+    var pendingFirstRowFocus by remember(movie.id) { mutableStateOf(value = true) }
     var externalActionError by remember(movie.id) { mutableStateOf<String?>(null) }
 
     // ── Multi-source state ────────────────────────────────────────────────────
@@ -193,7 +195,7 @@ fun MovieDetailsScreen(
 
     // ── Torrserver ────────────────────────────────────────────────────────────
     val torrserverAddress by viewModel.torrserverAddress.collectAsStateWithLifecycle()
-    val torrserverBaseUrl = remember(torrserverAddress) { torrserverAddress.orEmpty().trimEnd('/') }
+    val torrserverBaseUrl = remember(torrserverAddress) { torrserverAddress.trimEnd('/') }
     val playbackManager = remember(torrserverBaseUrl) {
         if (torrserverBaseUrl.isNotEmpty()) TorrserverPlaybackManager(torrserverBaseUrl) else null
     }
@@ -201,7 +203,7 @@ fun MovieDetailsScreen(
     // ── ImageRequest poster (Ultra-Optimized) ─────────────────────────────────
     val isLowRamDevice = remember(context) {
         val manager = context.getSystemService(ActivityManager::class.java)
-        manager?.isLowRamDevice == true || (manager?.memoryClass ?: 256) <= 128
+        (manager?.isLowRamDevice == true) || ((manager?.memoryClass ?: 256) <= 128)
     }
     // Decode size follows the rendered poster in the left detail pane. The pane is
     // 232dp wide with 16dp of padding on each side, so exactly 200dp of artwork is
@@ -218,7 +220,7 @@ fun MovieDetailsScreen(
     }
     // Posters are authored 2:3, so the height follows from the width in one multiply.
     val detailPosterHeightPx = remember(detailPosterWidthPx) {
-        detailPosterWidthPx * 3 / 2
+        (detailPosterWidthPx * 3) / 2
     }
     val posterRequest = remember(
         movie.id,
@@ -253,10 +255,9 @@ fun MovieDetailsScreen(
             playbackGeneration += 1
             val generation = playbackGeneration
             playbackJob?.cancel()
-            val manager = playbackManager
             val isMagnet = link.startsWith("magnet:", ignoreCase = true)
 
-            if (manager == null) {
+            if (playbackManager == null) {
                 viewModel.addToHistory(movie)
                 onTriggerPlayback()
                 PlaybackIntentHelper.playFallback(
@@ -267,12 +268,12 @@ fun MovieDetailsScreen(
                     strings = s,
                 )
             } else {
-                val infoHash = manager.extractInfoHash(link)
+                val infoHash = playbackManager.extractInfoHash(link)
                 isProcessingTorrserver = true
                 torrserverError = null
                 playbackJob = scope.launch {
                     try {
-                        val result = manager.resolveStream(link, title, infoHash)
+                        val result = playbackManager.resolveStream(link, title, infoHash)
                         if (generation != playbackGeneration) return@launch
                         when (result) {
                             is PlaybackResult.Stream -> {
@@ -314,7 +315,6 @@ fun MovieDetailsScreen(
                     }
                 }
             }
-            Unit
         }
     }
 
@@ -427,11 +427,12 @@ fun MovieDetailsScreen(
                 },
             )
 
-            // Premium two-pane detail layout (Netflix style): a tall poster panel anchored
-            // on the left with the action buttons and metadata stacked under it, and the
-            // magnet list taking the whole right side of the screen. The list now shares the
-            // row with the artwork instead of starting below it, so it keeps full height and
-            // 6+ rows are visible without scrolling on a 540dp TV.
+            // Premium two-pane detail layout (Netflix style): a tall panel anchored on the
+            // left with the film metadata and action buttons stacked at the top and the
+            // poster anchored at the bottom, and the magnet list taking the whole right
+            // side of the screen. The list now shares the row with the artwork instead of
+            // starting below it, so it keeps full height and 6+ rows are visible without
+            // scrolling on a 540dp TV.
             // The artwork is always mounted (never conditionally) so constrained TVs never
             // pay for a repeated bitmap decode on focus changes.
             Row(
@@ -440,7 +441,8 @@ fun MovieDetailsScreen(
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                // Left pane: big poster card with actions underneath.
+                // Left pane: film data at the top, action buttons under it, poster at the
+                // bottom.
                 Column(
                     modifier = Modifier
                         .width(232.dp)
@@ -454,24 +456,24 @@ fun MovieDetailsScreen(
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // The poster absorbs the leftover vertical space of the pane, so it is
-                    // as large as possible on every TV height without ever pushing the
-                    // buttons or the metadata out of the card.
-                    //
-                    // No stroke is drawn around the artwork: `Modifier.border` on top of
-                    // `Modifier.clip` forced Compose to allocate an extra offscreen
-                    // layer for the rounded corners on every redraw of this pane. The
-                    // pane background already separates the poster from the backdrop, so
-                    // the stroke was pure cost.
-                    AsyncImage(
-                        model = posterRequest,
-                        contentDescription = movie.title,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp)),
-                        contentScale = ContentScale.Crop,
-                    )
+                    // The film data leads the pane: genres and rating sit at the very top,
+                    // so the movie's facts are read before the eye travels down to the
+                    // buttons and the artwork.
+                    // Metadata only; the film title now lives in the top bar above.
+                    val metaLine = listOfNotNull(
+                        movie.genres?.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+                        movie.rating?.takeIf { it > 0.0 }?.let { "⭐ ${formatRating(it)}" },
+                    ).joinToString("    ")
+                    if (metaLine.isNotBlank()) {
+                        Text(
+                            text = metaLine,
+                            color = Grey,
+                            fontSize = 13.sp,
+                            lineHeight = 17.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
                     Spacer(Modifier.height(12.dp))
 
@@ -511,26 +513,44 @@ fun MovieDetailsScreen(
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Metadata only; the film title now lives in the top bar above.
-                    val metaLine = listOfNotNull(
-                        movie.genres?.takeIf { it.isNotEmpty() }?.joinToString(" · "),
-                        movie.rating?.takeIf { it > 0.0 }?.let { "⭐ ${formatRating(it)}" },
-                    ).joinToString("    ")
-                    if (metaLine.isNotBlank()) {
-                        Text(
-                            text = metaLine,
-                            color = Grey,
-                            fontSize = 13.sp,
-                            lineHeight = 17.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    // The poster anchors the bottom of the pane and absorbs the leftover
+                    // vertical space, so it stays as large as possible on every TV height
+                    // without ever pushing the data or the buttons out of the card.
+                    //
+                    // No stroke is drawn around the artwork: `Modifier.border` on top of
+                    // `Modifier.clip` forced Compose to allocate an extra offscreen
+                    // layer for the rounded corners on every redraw of this pane. The
+                    // pane background already separates the poster from the backdrop, so
+                    // the stroke was pure cost.
+                    AsyncImage(
+                        model = posterRequest,
+                        contentDescription = movie.title,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.Crop,
+                    )
                 }
 
                 // Right pane: quality/sort filters and the magnet link list.
-                Column(modifier = Modifier.weight(1f)) {
-            TorrentResultsColumnOptimized(
+                // Left-exit shortcut: walking left out of this pane used to land on the
+                // side-pane buttons first (Trailer, then Add to My List), so reaching the
+                // top bar's Back button meant stepping through every button in between.
+                // Focus now jumps straight to Back instead; the buttons stay reachable by
+                // pressing Down from Back (Back sits above them in the left column).
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusProperties {
+                            @Suppress("DEPRECATION")
+                            exit = { direction ->
+                                if (direction == FocusDirection.Left) backFocus
+                                else FocusRequester.Default
+                            }
+                        },
+                ) {
+                    TorrentResultsColumnOptimized(
                     unifiedTorrents = unifiedTorrents,
                     isLoading = isMultiSourceLoading,
                     sourceErrors = aggUiState.sourceErrors,
@@ -550,12 +570,12 @@ fun MovieDetailsScreen(
                     firstFocus = firstFocus,
                     retryFocus = retryFocus,
                     listState = listState,
-                    torrserverAddress = torrserverAddress.orEmpty(),
+                    torrserverAddress = torrserverAddress,
                     s = s,
                     totalResultsCount = aggUiState.totalResultsCount,
                     searchStats = aggUiState.searchStats,
                     onResetFilters = {
-                        aggregatedViewModel.setTorrentLanguageFilter(false)
+                        aggregatedViewModel.setTorrentLanguageFilter(enabled = false)
                         aggregatedViewModel.filterByQuality("All")
                     },
                     onRetry = { aggregatedViewModel.searchMovies(movie, forceRefresh = true) },
@@ -656,7 +676,7 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
     onOpenBrowser: (String) -> Unit,
 ) {
     Column(modifier = Modifier.weight(1f)) {
-        var showSortMenu by remember { mutableStateOf(false) }
+        var showSortMenu by remember { mutableStateOf(value = false) }
 
         // The per-provider progress chips (SourceLoadingChip) used to be rendered here.
         // They showed raw provider names - "TorrentsCSV", "YTS", "TPB" - as soon as Details
@@ -668,16 +688,16 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
 
         Row(
             modifier = Modifier.fillMaxWidth(), // Fără height fix: butonul Sort (~36dp) era tăiat la 30dp
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (unifiedTorrents.isNotEmpty() && qualities.size > 1) {
+            if ((unifiedTorrents.isNotEmpty()) && (qualities.size > 1)) {
                 val qualityListState = rememberLazyListState()
                 LazyRow(
                     state = qualityListState,
                     modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 2.dp),
-                    flingBehavior = rememberSnapFlingBehavior(lazyListState = qualityListState, snapPosition = SnapPosition.Start)
+                    flingBehavior = rememberSnapFlingBehavior(lazyListState = qualityListState, snapPosition = SnapPosition.Start),
                 ) {
                     items(qualities, key = { it }) { quality ->
                         val isSelected = selectedQualityFilter == quality
@@ -694,14 +714,14 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                                 Text(
                                     text = quality, 
                                     fontWeight = if (isSelected || isFocused) FontWeight.Black else FontWeight.Medium,
-                                    fontSize = 14.sp
+                                    fontSize = 14.sp,
                                 ) 
                             },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = SoftBlue,
                                 containerColor = if (isFocused) Color.White else Color(0xFF262626),
                                 labelColor = if (isFocused) Color.Black else Color.White,
-                                selectedLabelColor = Color.Black
+                                selectedLabelColor = Color.Black,
                             ),
                             shape = RoundedCornerShape(16.dp),
                             border = FilterChipDefaults.filterChipBorder(
@@ -710,8 +730,8 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                                 borderWidth = 1.dp,
                                 selectedBorderWidth = 2.dp,
                                 enabled = true,
-                                selected = isSelected
-                            )
+                                selected = isSelected,
+                            ),
                         )
                     }
                 }
@@ -732,7 +752,7 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                         Text(
                             text = if (languageFilterEnabled) s.torrentLanguageFilter else s.allFilter,
                             fontWeight = if (languageFilterEnabled || languageChipFocused) FontWeight.Black else FontWeight.Medium,
-                            fontSize = 14.sp
+                            fontSize = 14.sp,
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
@@ -798,19 +818,37 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                 }
             }
 
-            // --- Torrserver Status ---
-            if (isProcessingTorrserver || torrserverError != null) {
-                Spacer(Modifier.width(12.dp))
+        }
+
+        // --- Torrserver status: own line, never inside the filter Row above ---
+        // The filter Row is bounded by the right pane (~680dp on a 960dp TV) and this
+        // banner used to share it with the quality chips LazyRow, the language chip
+        // (~140dp) and the Sort button (~196dp). The chips were the only weighted child
+        // in that Row, so they absorbed every pixel the banner took: while a magnet link
+        // was being handed to Torrserver the quality chips collapsed to ~79dp and
+        // visually collided with "Processing in Torrserver...". Longer translations
+        // ("Verarbeitung in Torrserver...") pushed the banner past the pane edge
+        // entirely. Status and filters now sit on separate lines, so neither can steal
+        // width from the other: the quality selection keeps its full width while a link
+        // is processing, and the status message is never truncated.
+        // Rendered only while there is something to report, so the common case keeps the
+        // single-row header and the results list keeps its full height.
+        if ((isProcessingTorrserver) || (torrserverError != null)) {
+            Spacer(Modifier.height(6.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (isProcessingTorrserver) {
                     TorrserverProcessingBanner(
                         message = s.processingTorrserver,
-                        modifier = Modifier.padding(vertical = 2.dp)
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 torrserverError?.let {
                     TorrserverErrorBanner(
                         message = s.torrserverError.format(it),
-                        modifier = Modifier.padding(vertical = 2.dp)
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
@@ -828,7 +866,7 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
         // Hidden while loading and for the zero-result states, where the empty-state text below
         // already explains the situation and a "0 results" header would only contradict it.
         val stats = searchStats
-        if (!isLoading && unifiedTorrents.isNotEmpty() && stats != null) {
+        if ((!isLoading) && (unifiedTorrents.isNotEmpty()) && (stats != null)) {
             val hiddenByFilter = totalResultsCount - unifiedTorrents.size
             Text(
                 text = buildString {
@@ -891,7 +929,7 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                     onClick = onRetry,
                 )
             }
-        } else if (unifiedTorrents.isEmpty() && totalResultsCount > 0) {
+        } else if ((unifiedTorrents.isEmpty()) && (totalResultsCount > 0)) {
             // The sources did answer, but the quality/language filters hid every row. The old
             // code fell through to the generic "no sources found" state here, which blamed the
             // providers for a filter the user had just applied.

@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased — 2026-10-31
+
+### Changed
+
+- **Performance pass over the aggregated-torrent hot path** (`OPTIMIZATION_REPORT_2026-10-31_RO.md`).
+  Every change is a strict reduction in work with no behaviour change; the existing 141 unit
+  tests pass unmodified.
+  - `UnifiedTorrent.compareTo` no longer routes through `compareValuesBy(…)`, whose
+    `vararg selectors` parameter allocated an `Object[]` plus four lambdas **per comparison**
+    (~40k throw-away objects per 800-row sort, repeated on every provider emission). It is now
+    an allocation-free ladder over the already-memoized keys, with `seasonEpisode ?: "ZZZ"`
+    materialized once per instance.
+  - `TorrentResultFilter.filterAndSort` collapsed three full list traversals into one, and
+    `normalizeQualityLabel` — up to six regex scans — now runs **once** per row per emission
+    instead of twice. Its five sort comparators are precompiled allocation-free ladders: the
+    previous `compareBy { … }.thenByDescending { … }` chains allocated one array per comparison
+    *per level* (~24k per sort).
+  - `normalizeQualityLabel` gained a bounded memo (512 entries, short inputs only, so the whole
+    torrent titles `extractQuality` funnels through it cannot churn the map).
+  - `AggregatedTorrentViewModel.preferredTorrent` no longer rebuilds its three-level comparator
+    for every duplicate row; it is hoisted into the companion object.
+- **The catalogue grid now downloads grid-sized artwork instead of full-size artwork.** Grid
+  cards decode into a fixed 300×450 box (220×330 on low-RAM) but always resolved the *largest*
+  poster tier: TMDB entries published w500 for all three fields, and `mergeDuplicateMovies`
+  collapsed all three to the largest URL — so every card pulled a YTS `large_cover_image`
+  (800×1200, ~120-250 KB) where `medium_cover_image` (400×600, ~40-70 KB) is pixel-identical
+  after downsampling, roughly **4× the bytes and 4× the JPEG decode work per card**.
+  - New `RemoteHosts.TMDB_POSTER_GRID_BASE_URL` (`…/t/p/w342/`) for the grid; w500 stays
+    reserved for the details pane.
+  - `mergeDuplicateMovies` keeps the poster tiers separate instead of collapsing them.
+  - New `gridPosterUrl(medium, large, small)` helper is used by **both** grid call sites (card
+    and prefetch): Coil keys its memory cache on URL *and* size, so a prefetch resolving a
+    different tier than the card would spend bandwidth on artwork never displayed.
+  - Sources without a medium tier (EZTV episode stills, series-catalogue rows) fall back to
+    exactly the artwork they already used, so nothing is downscaled below its previous size.
+- `MovieViewModel.todayUtc()` is memoized per UTC day instead of constructing a
+  `SimpleDateFormat` and looking up the UTC `TimeZone` on every TMDB catalogue request.
+- **Coil decode parallelism raised from 2 to 4 on TV-class devices**
+  (`MovieTorrentApplication.TV_DECODE_PARALLELISM`): TV hardware typically exposes 4-8
+  cores, so doubling decoder concurrency shortens poster decode bursts during grid
+  population; fetch parallelism keeps its existing cap of 4 and low-RAM devices still
+  decode on a single thread (`LOW_MEMORY_DECODE_PARALLELISM = 1`).
+- **Details-screen D-pad and layout polish** (`MovieDetailsScreen`): walking Left out of
+  the torrent list now jumps straight to the top bar's Back button
+  (`focusProperties { exit = … }`) instead of stepping through every side-pane button;
+  Back still reaches those buttons with Down. The genres/rating line moved back above
+  the poster, and the poster now owns the pane's leftover height (`weight(1f)`) so it
+  renders as large as the TV allows. The rounded stroke around the artwork was removed:
+  `Modifier.border` over `Modifier.clip` forced an extra offscreen layer on every redraw.
+
+### Fixed
+
+- **Launcher icon restored to square app artwork.** The `.webp → .png` icon swap had
+  replaced `app_icon.png` with a byte-identical copy of `tv_banner.png` (320×180): in the
+  square launcher slots (`android:icon`, `android:roundIcon`,
+  `windowSplashScreenAnimatedIcon`) the 16:9 art was shrunk to 176×100 and re-upscaled
+  ~1.94×, shipping a visibly soft logo, and lint's `IconDuplicates` flagged the pair.
+  `app_icon.png` is now regenerated at its original 176×176 from
+  `app/src/main/ic_launcher-playstore.png` (the canonical 512×512 artwork of the same
+  logo); `tv_banner.png` is unchanged.
+
+### Notes
+
+- `LazyVerticalGrid`'s `beyondViewportItemCount` (which the grid's comment claimed but never
+  set) **no longer exists** in Compose Foundation 1.12. Its replacement
+  (`LazyLayoutCacheWindow` / `rememberLazyGridState(cacheWindow = …)` /
+  `LazyGridPrefetchStrategy(cacheWindow)`) is still `@ExperimentalFoundationApi`, so it is
+  deliberately not adopted in a production build — permanently composing offscreen cards is the
+  same speculative work this app already removes elsewhere for TV hardware. The misleading
+  comment was replaced with an accurate one documenting the API status and the decision.
+
 ## 2.1.1 — 2026-10-05 (versionCode 11)
 
 ### Fixed
