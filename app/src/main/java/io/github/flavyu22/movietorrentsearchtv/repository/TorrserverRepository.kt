@@ -226,6 +226,7 @@ class TorrserverRepository(private val context: Context) {
                                     latencyMs = status.latencyMs,
                                     isOnline = true,
                                     address = candidate.address,
+                                    version = status.version,
                                 )
                             }
                         }

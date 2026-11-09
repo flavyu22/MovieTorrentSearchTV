@@ -47,6 +47,8 @@ fun OptimizedTorrserverDialog(
     val issue by torrserverViewModel.issue.collectAsStateWithLifecycle()
     val isScanning by torrserverViewModel.isScanning.collectAsStateWithLifecycle()
     val manualAddress by torrserverViewModel.manualAddress.collectAsStateWithLifecycle()
+    val serverVersion by torrserverViewModel.serverVersion.collectAsStateWithLifecycle()
+    val serverUpdate by torrserverViewModel.serverUpdate.collectAsStateWithLifecycle()
 
     var showManualInput by remember { mutableStateOf(false) }
     var focusFirstResultAfterScan by remember { mutableStateOf(false) }
@@ -195,6 +197,35 @@ fun OptimizedTorrserverDialog(
                                         color = Color.White.copy(alpha = 0.7f),
                                         fontSize = 14.sp
                                     )
+                                    serverVersion?.let { version ->
+                                        Text(
+                                            s.torrserverServerVersion.format(version),
+                                            color = Color.White.copy(alpha = 0.7f),
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                    // Informational upstream-version notice; never offers a download.
+                                    when (val update = serverUpdate) {
+                                        is TorrserverViewModel.ServerUpdateState.UpdateAvailable ->
+                                            Text(
+                                                s.torrserverUpdateAvailable.format(update.latest),
+                                                color = Color(0xFFFFA726),
+                                                fontSize = 14.sp
+                                            )
+                                        is TorrserverViewModel.ServerUpdateState.UpToDate ->
+                                            Text(
+                                                s.torrserverUpToDate,
+                                                color = Color(0xFF4CAF50),
+                                                fontSize = 14.sp
+                                            )
+                                        is TorrserverViewModel.ServerUpdateState.CheckFailed ->
+                                            Text(
+                                                s.torrserverUpdateCheckFailed,
+                                                color = Color.White.copy(alpha = 0.5f),
+                                                fontSize = 14.sp
+                                            )
+                                        TorrserverViewModel.ServerUpdateState.Unknown -> Unit
+                                    }
                                 }
                             }
                         }

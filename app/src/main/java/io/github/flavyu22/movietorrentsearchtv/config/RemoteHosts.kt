@@ -22,6 +22,14 @@ object RemoteHosts {
     const val TMDB_POSTER_GRID_BASE_URL = "https://image.tmdb.org/t/p/w342/"
     const val PIRATE_BAY_SITE_URL = "https://thepiratebay.org"
     const val PIRATE_BAY_API_URL = "https://apibay.org"
+
+    /**
+     * Canonical upstream release feed for the informational TorrServer update notice.
+     * Never drives a download or install — the JSON only names the newest upstream tag
+     * (see [io.github.flavyu22.movietorrentsearchtv.security.TorrserverReleaseUrlPolicy]).
+     */
+    const val TORRSERVER_RELEASES_API_URL =
+        "https://api.github.com/repos/YouROK/TorrServer/releases/latest"
     const val EZTV_SITE_URL = "https://eztvx.to"
     const val EZTV_API_URL = "$EZTV_SITE_URL/api/get-torrents"
 

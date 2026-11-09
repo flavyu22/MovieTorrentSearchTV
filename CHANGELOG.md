@@ -2,6 +2,28 @@
 
 ## Unreleased — 2026-10-31
 
+### Added
+
+- **TorrServer update awareness** — an informational notice, not a self-update mechanism.
+  The TorrServer settings screen now shows the connected server's `/echo` version and
+  compares it with the canonical upstream release (`YouROK/TorrServer`, `releases/latest`
+  via the GitHub API): "up to date" or "update available: <tag>". Nothing is ever
+  downloaded or installed — the feed exposes only the newest tag name.
+  - `TorrserverReleaseUrlPolicy` pins the feed to one exact HTTPS URL (host, path, no
+    query/credentials/redirects); the dedicated client revalidates every network hop and
+    never follows redirects (`security/UpdateUrlPolicies.kt`).
+  - `TorrserverReleaseRepository` bounds the response (512 KB), accepts only tags the
+    version grammar can compare, and memoizes the answer for 6 h
+    (`repository/TorrserverReleaseRepository.kt`).
+  - `TorrServerVersion` parses/compares the `MatriX.NNN[.N]` grammar shared by `/echo` and
+    release tags; unparseable input keeps the notice silent (`util/TorrServerVersion.kt`).
+  - `DiscoveredServer` carries the probed version, `TorrserverViewModel` exposes
+    `serverVersion`/`serverUpdate` states (reset on disable/re-save), and the notice is
+    translated into all 9 app languages.
+  - JVM tests: `TorrServerVersionTest` (grammar/ordering), `TorrserverReleaseUrlPolicyTest`
+    (allow-list), `TorrserverReleaseRepositoryTest` (loopback mockwebserver3: parsing,
+    malformed/hostile payloads, redirects, size cap, cache TTL).
+
 ### Changed
 
 - **Performance pass over the aggregated-torrent hot path** (`OPTIMIZATION_REPORT_2026-10-31_RO.md`).

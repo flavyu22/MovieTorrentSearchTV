@@ -16,6 +16,8 @@ data class DiscoveredServer(
     val isOnline: Boolean = false,
     /** Canonical endpoint, preserving HTTPS and any explicit non-default port. */
     val address: String? = null,
+    /** Server `/echo` version captured during discovery; drives the update notice. */
+    val version: String? = null,
 )
 
 data class TorrserverStatus(

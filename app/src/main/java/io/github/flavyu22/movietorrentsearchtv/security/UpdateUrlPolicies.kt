@@ -99,3 +99,32 @@ object UpdateUrlPolicy {
         return "https://$ALLOWED_HOST${uri.rawPath}"
     }
 }
+
+/**
+ * Feed for the informational TorrServer update notice. Unlike the app's own updater this
+ * endpoint never triggers a download or install: the release JSON only names the latest
+ * upstream tag, which the settings screen compares with the connected server's `/echo`
+ * version. Exact-host, exact-path HTTPS with no query, credentials or redirects.
+ */
+object TorrserverReleaseUrlPolicy {
+    private const val ALLOWED_HOST = "api.github.com"
+    private const val ALLOWED_PATH = "/repos/YouROK/TorrServer/releases/latest"
+    private const val MAX_URL_LENGTH = 512
+
+    fun validate(url: String): String? {
+        if (url.length !in 1..MAX_URL_LENGTH || url.any { it.isWhitespace() || it.isISOControl() }) {
+            return null
+        }
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            uri.isOpaque ||
+            !uri.host.equals(ALLOWED_HOST, ignoreCase = true) ||
+            uri.userInfo != null ||
+            uri.query != null ||
+            uri.fragment != null ||
+            uri.port !in listOf(-1, 443) ||
+            uri.rawPath != ALLOWED_PATH
+        ) return null
+        return "https://$ALLOWED_HOST$ALLOWED_PATH"
+    }
+}

@@ -8,7 +8,9 @@ import androidx.lifecycle.viewModelScope
 import io.github.flavyu22.movietorrentsearchtv.model.DiscoveredServer
 import io.github.flavyu22.movietorrentsearchtv.model.TorrserverConfig
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverEndpoint
+import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverReleaseRepository
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverRepository
+import io.github.flavyu22.movietorrentsearchtv.util.TorrServerVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,10 +43,20 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
     private val _issue = MutableStateFlow<TorrserverIssue?>(null)
     val issue: StateFlow<TorrserverIssue?> = _issue
 
+    /** `/echo` version of the connected server; null until a probe confirms one. */
+    private val _serverVersion = MutableStateFlow<String?>(null)
+    val serverVersion: StateFlow<String?> = _serverVersion
+
+    /** Informational comparison against the canonical upstream release feed. */
+    private val _serverUpdate =
+        MutableStateFlow<ServerUpdateState>(ServerUpdateState.Unknown)
+    val serverUpdate: StateFlow<ServerUpdateState> = _serverUpdate
+
     private var scanJob: Job? = null
     private var connectionJob: Job? = null
     private val scanGeneration = AtomicLong(0L)
     private val connectionGeneration = AtomicLong(0L)
+    private val updateGeneration = AtomicLong(0L)
 
     enum class TorrserverIssue {
         INVALID_ADDRESS,
@@ -57,6 +69,14 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         data object Disconnected : ConnectionState
         data class Connected(val address: String, val latency: Long) : ConnectionState
         data class Error(val address: String, val issue: TorrserverIssue) : ConnectionState
+    }
+
+    /** Never offers a download or install — the notice only names the newer upstream tag. */
+    sealed interface ServerUpdateState {
+        data object Unknown : ServerUpdateState
+        data class UpToDate(val current: String, val latest: String) : ServerUpdateState
+        data class UpdateAvailable(val current: String, val latest: String) : ServerUpdateState
+        data class CheckFailed(val current: String) : ServerUpdateState
     }
 
     init {
@@ -99,6 +119,9 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         connectionJob?.cancel()
         connectionJob = null
         _connectionState.value = ConnectionState.Disconnected
+        updateGeneration.incrementAndGet()
+        _serverVersion.value = null
+        _serverUpdate.value = ServerUpdateState.Unknown
         preferences.edit {
             putString(ADDRESS_KEY, normalized)
             putLong(
@@ -116,6 +139,9 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         connectionGeneration.incrementAndGet()
         connectionJob?.cancel()
         connectionJob = null
+        updateGeneration.incrementAndGet()
+        _serverVersion.value = null
+        _serverUpdate.value = ServerUpdateState.Unknown
         preferences.edit {
             remove(ADDRESS_KEY)
             putLong(
@@ -190,6 +216,11 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectDiscoveredServer(server: DiscoveredServer) {
         savePrimaryAddress(server.address ?: "http://${server.ip}:${server.port}")
+        // Discovery already probed /echo; reuse that version instead of probing twice.
+        server.version?.takeIf { it.isNotBlank() }?.let { version ->
+            _serverVersion.value = version
+            evaluateServerUpdate(version)
+        }
     }
 
     fun testConnection(address: String) {
@@ -221,6 +252,32 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
                 val latency = (System.nanoTime() - startedAt) / 1_000_000L
                 _config.value = _config.value.copy(lastError = null)
                 _connectionState.value = ConnectionState.Connected(normalized, latency)
+                status.version.takeIf { it.isNotBlank() }?.let { version ->
+                    _serverVersion.value = version
+                    evaluateServerUpdate(version)
+                }
+            }
+        }
+    }
+
+    /**
+     * Compares the connected server's `/echo` version with the canonical upstream release.
+     * Purely informational: the notice names the newer tag and nothing else — no download,
+     * no install, no deep link. The feed answer is memoized, so repeated connections do not
+     * re-query GitHub within the cache window.
+     */
+    private fun evaluateServerUpdate(current: String) {
+        val generation = updateGeneration.incrementAndGet()
+        viewModelScope.launch {
+            val latest = TorrserverReleaseRepository.fetchLatest()
+            if (generation != updateGeneration.get()) return@launch
+            val comparison = latest?.let { TorrServerVersion.compare(current, it.tagName) }
+            _serverUpdate.value = when {
+                latest == null || comparison == null ->
+                    ServerUpdateState.CheckFailed(current)
+                comparison < 0 ->
+                    ServerUpdateState.UpdateAvailable(current, latest.tagName)
+                else -> ServerUpdateState.UpToDate(current, latest.tagName)
             }
         }
     }
