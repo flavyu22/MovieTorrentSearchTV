@@ -7,6 +7,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,7 +19,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.Icon
@@ -27,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -88,6 +92,7 @@ fun EpisodePickerDialog(
     files: List<TorrentVideoFile>,
     s: AppStrings,
     progress: List<PlaybackProgress> = emptyList(),
+    episodeNames: suspend (season: Int) -> Map<Int, String> = { emptyMap() },
     onSelect: (TorrentVideoFile) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -97,6 +102,12 @@ fun EpisodePickerDialog(
         files.map { byKey[PlaybackProgress.itemKey(it, isSeries = true)] }
     }
     val next = remember(files) { nextToWatch(watched) }
+    val names = remember(files) { mutableStateMapOf<Pair<Int, Int>, String>() }
+    LaunchedEffect(files) {
+        files.mapNotNull { it.episode?.first }.distinct().forEach { season ->
+            episodeNames(season).forEach { (number, name) -> names[season to number] = name }
+        }
+    }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (next - 1).coerceAtLeast(0))
     PlaybackDialog(onDismiss, nextFocus) {
         DialogTitle(s.chooseEpisode)
@@ -108,6 +119,7 @@ fun EpisodePickerDialog(
             itemsIndexed(files, key = { index, _ -> index }) { index, file ->
                 EpisodeRow(
                     file = file,
+                    episodeName = file.episode?.let(names::get),
                     progress = watched[index],
                     s = s,
                     modifier = if (index == next) Modifier.focusRequester(nextFocus) else Modifier,
@@ -115,6 +127,26 @@ fun EpisodePickerDialog(
                 )
             }
         }
+    }
+}
+
+/** The whole description of a title. */
+@Composable
+fun DescriptionDialog(title: String, text: String, s: AppStrings, onDismiss: () -> Unit) {
+    val closeFocus = remember { FocusRequester() }
+    PlaybackDialog(onDismiss, closeFocus) {
+        DialogTitle(title)
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 15.sp,
+            lineHeight = 21.sp,
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(vertical = 14.dp)
+                .verticalScroll(rememberScrollState()),
+        )
+        NetflixDialogButton(s.close, Modifier.focusRequester(closeFocus), onDismiss)
     }
 }
 
@@ -155,7 +187,7 @@ fun PlaybackFailureDialog(
 private fun PlaybackDialog(
     onDismiss: () -> Unit,
     initialFocus: FocusRequester,
-    content: @Composable () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     Dialog(onDismiss, DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -194,6 +226,7 @@ private fun DialogTitle(text: String) {
 @Composable
 private fun EpisodeRow(
     file: TorrentVideoFile,
+    episodeName: String?,
     progress: PlaybackProgress?,
     s: AppStrings,
     modifier: Modifier,
@@ -206,7 +239,8 @@ private fun EpisodeRow(
     // The first folder is the torrent's own name, the same for every file.
     val shortPath = remember(file) { file.path.substringAfter('/') }
     val episode = file.episode?.let { (season, number) ->
-        "${s.seasonLabel.format(season)} · ${s.episodeLabel.format(number)}"
+        listOfNotNull(s.seasonLabel.format(season), s.episodeLabel.format(number), episodeName)
+            .joinToString(" · ")
     }
     Surface(
         onClick = onClick,

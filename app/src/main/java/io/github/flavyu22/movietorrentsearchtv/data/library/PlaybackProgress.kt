@@ -35,7 +35,13 @@ data class PlaybackProgress(
             else -> (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
         }
 
+    /** Season and episode, when [itemKey] names them. */
+    val episode: Pair<Int, Int>?
+        get() = EPISODE_KEY.matchEntire(itemKey)?.destructured
+            ?.let { (season, number) -> season.toInt() to number.toInt() }
+
     companion object {
+        private val EPISODE_KEY = Regex("s(\\d{1,4})e(\\d{1,4})")
         const val MIN_RESUME_MS = 60_000L
         private const val FINISHED_FRACTION = 0.95
         private const val MAX_NAME_CHARS = 200

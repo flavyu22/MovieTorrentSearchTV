@@ -22,11 +22,17 @@ object PreferredPlayerStore {
     fun get(context: Context, type: String): ComponentName? {
         val key = if (type == TYPE_MAGNET) PREFERRED_MAGNET_KEY else PREFERRED_VIDEO_KEY
         val flattened = preferences(context).getString(key, null)?.takeIf { it.isNotBlank() } ?: return null
-        return ComponentName.unflattenFromString(flattened) ?: run {
+        val component = ComponentName.unflattenFromString(flattened)
+        // Older versions remembered the stub, and never opened a player installed later.
+        if (component == null || isTvStub(component.packageName)) {
             clear(context, type)
-            null
+            return null
         }
+        return component
     }
+
+    /** Android TV answers for missing apps with a system stub that only says "not available". */
+    fun isTvStub(packageName: String): Boolean = packageName.contains("frameworkpackagestubs")
 
     fun save(context: Context, component: ComponentName, type: String) {
         val key = if (type == TYPE_MAGNET) PREFERRED_MAGNET_KEY else PREFERRED_VIDEO_KEY
@@ -67,6 +73,7 @@ class PlayerSelectionReceiver : BroadcastReceiver() {
         )
 
         if (selectedComponent != null && selectedComponent.packageName != context.packageName &&
+            !PreferredPlayerStore.isTvStub(selectedComponent.packageName) &&
             type in setOf(PreferredPlayerStore.TYPE_VIDEO, PreferredPlayerStore.TYPE_MAGNET)
         ) {
             PreferredPlayerStore.save(context, selectedComponent, type)

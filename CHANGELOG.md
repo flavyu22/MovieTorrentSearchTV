@@ -38,6 +38,9 @@
 - **A film and a series with the same TMDB number were one title** in My List and the history.
   Series now have their own ids; saved lists are converted.
 - **One press erased My List or the history.** Both now ask first.
+- **Without a video player, Android TV's empty stub was remembered as the player**, so one
+  installed later never opened. The stub is now ignored, also when an older version saved it, and
+  the "install a player" message is shown. Players that accept only `http` links are now found.
 
 ### Performance
 
@@ -58,6 +61,14 @@
   after the app has closed itself: a small activity waits for the player's result. OxigenPlayer
   reports nothing, but remembers the place itself for the same torrent.
 - **The episode list shows what was watched** and opens on the episode to watch next.
+- **"Watch Next" on the Android TV home screen.** Up to five cards: unfinished titles, and the next
+  episode once it was broadcast. A card opens the title, and continues it when a TorrServer is
+  set. Signing out removes the cards; a card the viewer removed returns only after watching again.
+- **Continue button** on the title page: same torrent, file and position.
+- **Descriptions and running time** from TMDB, in the app language or else in English. OK on the
+  description opens all of it.
+- **Episode names** in the results and in the episode list, with a tick on watched episodes. A
+  series opens on the season being watched instead of the first.
 - **Backup** (menu): My List, history, progress and recent searches are saved to a file and
   restored from it. Passwords and server addresses are never included. Without a system file
   picker, as on many TVs, the file goes to the app's own folder.

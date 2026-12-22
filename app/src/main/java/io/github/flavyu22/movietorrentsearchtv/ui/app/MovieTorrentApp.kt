@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.currentBackStackEntryAsState
 import io.github.flavyu22.movietorrentsearchtv.navigation.AppNavGraph
+import io.github.flavyu22.movietorrentsearchtv.navigation.Routes
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackIntentHelper
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackResult
 import io.github.flavyu22.movietorrentsearchtv.playback.PlayerRelayActivity
@@ -52,6 +53,7 @@ import io.github.flavyu22.movietorrentsearchtv.viewmodel.MovieViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -137,6 +139,22 @@ fun MovieTorrentApp(
             }
 
             if (shouldShowApp) {
+                val titleRequest by viewModel.titleRequest.collectAsStateWithLifecycle()
+                LaunchedEffect(titleRequest) {
+                    val request = titleRequest ?: return@LaunchedEffect
+                    // The navigation graph is set a moment after the profile is unlocked.
+                    appState.navController.currentBackStackEntryFlow.first()
+                    val movie = movieViewModel.libraryMovie(request.contentId)
+                    if (movie != null) {
+                        movieViewModel.selectMovie(movie)
+                        movieViewModel.requestResume(movie.id.takeIf { request.startPlayback })
+                        appState.navController.navigate(Routes.details(movie.id)) {
+                            popUpTo(Routes.HOME)
+                        }
+                    }
+                    viewModel.consumeTitleRequest(request)
+                }
+
                 val torrserverAddress by
                     movieViewModel.torrserverAddress.collectAsStateWithLifecycle()
                 val request = appUiState.magnetPlaybackRequest

@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -81,6 +82,9 @@ class AppViewModel(
             ?.takeIf(String::isNotBlank)
             ?: BuildConfig.TMDB_API_KEY,
     )
+
+    private val _titleRequest = MutableStateFlow<TitleRequest?>(null)
+    val titleRequest: StateFlow<TitleRequest?> = _titleRequest.asStateFlow()
 
     private val _uiEvents = MutableSharedFlow<UiEvent>()
     val uiEvents: SharedFlow<UiEvent> = _uiEvents.asSharedFlow()
@@ -347,6 +351,7 @@ class AppViewModel(
         // External requests never survive leaving the app.
         _pendingMagnet.value = null
         _magnetPlaybackRequest.value = null
+        _titleRequest.value = null
         sessionLockPolicy.onBackgrounded(SystemClock.elapsedRealtime())
         backgroundLockJob?.cancel()
         // During playback the dedicated two-minute auto-exit (started when playback
@@ -382,6 +387,15 @@ class AppViewModel(
         lastAcceptedMagnetAtMs = now
         _pendingMagnet.value = magnet
         return true
+    }
+
+    /** Asked for by a home screen card; waits here until the profile is unlocked. */
+    fun openTitle(contentId: Long, startPlayback: Boolean) {
+        _titleRequest.value = TitleRequest(contentId, startPlayback)
+    }
+
+    fun consumeTitleRequest(request: TitleRequest) {
+        _titleRequest.compareAndSet(request, null)
     }
 
     fun confirmPendingMagnet() {
@@ -541,6 +555,8 @@ class AppViewModel(
         val authState: AuthState = AuthState.Idle,
         val tmdbApiKey: String = "",
     )
+
+    data class TitleRequest(val contentId: Long, val startPlayback: Boolean)
 
     data class MagnetPlaybackRequest(val id: Long, val magnet: String)
 

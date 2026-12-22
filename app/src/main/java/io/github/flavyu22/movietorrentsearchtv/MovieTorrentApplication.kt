@@ -17,6 +17,7 @@ import coil3.request.bitmapConfig
 import coil3.request.crossfade
 import coil3.size.Precision
 import io.github.flavyu22.movietorrentsearchtv.di.NetworkManager
+import io.github.flavyu22.movietorrentsearchtv.tv.WatchNextPublisher
 import kotlinx.coroutines.Dispatchers
 import okhttp3.Dispatcher
 import okio.Path.Companion.toOkioPath
@@ -25,6 +26,7 @@ class MovieTorrentApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        WatchNextPublisher.start(this)
     }
 
     @OptIn(ExperimentalCoilApi::class)

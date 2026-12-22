@@ -54,6 +54,9 @@ abstract class LibraryDao {
     @Query("SELECT * FROM playback_progress ORDER BY updatedAt DESC")
     abstract suspend fun allProgress(): List<PlaybackProgress>
 
+    @Query("SELECT * FROM playback_progress")
+    abstract fun observeAllProgress(): Flow<List<PlaybackProgress>>
+
     @Upsert
     abstract suspend fun upsertProgress(rows: List<PlaybackProgress>)
 

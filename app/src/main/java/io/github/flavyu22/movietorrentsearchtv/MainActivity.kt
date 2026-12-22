@@ -24,6 +24,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import io.github.flavyu22.movietorrentsearchtv.security.SecurityUtils
+import io.github.flavyu22.movietorrentsearchtv.tv.WatchNextPublisher
 import io.github.flavyu22.movietorrentsearchtv.ui.app.MovieTorrentApp
 import io.github.flavyu22.movietorrentsearchtv.ui.app.rememberMovieTorrentAppState
 import io.github.flavyu22.movietorrentsearchtv.ui.locals.LocalAppLanguage
@@ -130,6 +131,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        WatchNextPublisher.titleId(intent)?.let { id ->
+            appViewModel.openTitle(id, WatchNextPublisher.mayStartPlayback(this, intent!!))
+            return
+        }
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri: Uri = intent.data ?: return
         if (uri.scheme.equals("magnet", ignoreCase = true)) {

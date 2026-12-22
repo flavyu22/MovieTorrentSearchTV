@@ -97,6 +97,30 @@ interface MovieApiService {
         @Query("language") language: String = "en-US",
         @Query("append_to_response") append: String = "external_ids,alternative_titles",
     ): TmdbTitleDetails
+
+    // --- TMDB (descriptions, seasons, episode names) ---
+    @GET("${RemoteHosts.TMDB_API_BASE_URL}{mediaType}/{tmdbId}")
+    suspend fun getTmdbInfo(
+        @Path("mediaType") mediaType: String,
+        @Path("tmdbId") tmdbId: Long,
+        @Query("api_key") apiKey: String,
+        @Query("language") language: String,
+    ): TmdbInfoResponse
+
+    @GET("${RemoteHosts.TMDB_API_BASE_URL}tv/{tmdbId}/season/{season}")
+    suspend fun getTmdbSeason(
+        @Path("tmdbId") tmdbId: Long,
+        @Path("season") season: Int,
+        @Query("api_key") apiKey: String,
+        @Query("language") language: String,
+    ): TmdbSeasonResponse
+
+    @GET("${RemoteHosts.TMDB_API_BASE_URL}find/{imdbId}")
+    suspend fun findTmdbTitle(
+        @Path("imdbId") imdbId: String,
+        @Query("api_key") apiKey: String,
+        @Query("external_source") source: String = "imdb_id",
+    ): TmdbFindResponse
 }
 
 data class UpdateInfo(

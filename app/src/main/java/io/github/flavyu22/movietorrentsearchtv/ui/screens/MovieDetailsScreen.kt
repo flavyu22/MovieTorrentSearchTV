@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -64,6 +65,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -96,7 +98,10 @@ import io.github.flavyu22.movietorrentsearchtv.playback.TorrentVideoFile
 import io.github.flavyu22.movietorrentsearchtv.playback.TorrserverPlaybackManager
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverCredentials
 import io.github.flavyu22.movietorrentsearchtv.ui.components.EpisodePickerDialog
+import io.github.flavyu22.movietorrentsearchtv.ui.components.DescriptionDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.components.HorizontalSelectionMenu
+import io.github.flavyu22.movietorrentsearchtv.ui.components.formatPosition
+import io.github.flavyu22.movietorrentsearchtv.data.library.ContinueWatching
 import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixHeaderButton
 import io.github.flavyu22.movietorrentsearchtv.ui.components.PlaybackFailureDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.components.QualityBadge
@@ -180,21 +185,20 @@ private fun formatUploadDay(millis: Long): String? {
     return runCatching { UploadDayFormat.get()!!.format(Date(millis)) }.getOrNull()
 }
 
-private data class PendingPlayback(
+private data class PlayRequest(
     val link: String,
     val title: String,
-    /** The episode chosen from the list, when there was one. */
-    val file: TorrentVideoFile?,
-    val startMs: Long?,
-    val result: PlaybackResult,
+    /** The episode chosen from the list, or the file being continued. */
+    val file: TorrentVideoFile? = null,
+    /** Null until it is known where to start. */
+    val startMs: Long? = null,
+    /** The saved progress being continued; see [PlaybackProgress.itemKey]. */
+    val itemKey: String? = null,
 )
 
-private data class ResumeOffer(
-    val link: String,
-    val title: String,
-    val file: TorrentVideoFile?,
-    val positionMs: Long,
-)
+private data class PendingPlayback(val request: PlayRequest, val result: PlaybackResult)
+
+private data class ResumeOffer(val request: PlayRequest, val positionMs: Long)
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -221,6 +225,9 @@ fun MovieDetailsScreen(
     val progress by remember(viewModel, movie.id) { viewModel.playbackProgress(movie.id) }
         .collectAsStateWithLifecycle(emptyList())
     val currentProgress by rememberUpdatedState(progress)
+    val info by produceState<TitleInfo?>(null, movie.id, langCode) { value = viewModel.titleInfo(movie) }
+    val currentSeason = remember(progress, info) { ContinueWatching.currentSeason(progress, info) }
+    var showDescription by remember(movie.id) { mutableStateOf(value = false) }
     var playbackJob by remember(movie.id) { mutableStateOf<Job?>(null) }
     var playbackGeneration by remember(movie.id) { mutableIntStateOf(0) }
     val firstFocus = remember(movie.id) { FocusRequester() }
@@ -235,6 +242,11 @@ fun MovieDetailsScreen(
     // first row: sources keep streaming in after the first focus, and re-sorting used to
     // push the focused row (and the scroll position) into the middle of the list.
     var userNavigated by remember(movie.id) { mutableStateOf(value = false) }
+    // The list opens on the season being watched, and stays there once the user moves:
+    // replacing the rows would take the focus away.
+    var openingSeason by remember(movie.id) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(currentSeason) { if (!userNavigated) openingSeason = currentSeason }
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
     var externalActionError by remember(movie.id) { mutableStateOf<String?>(null) }
 
     // ── Multi-source state ────────────────────────────────────────────────────
@@ -370,7 +382,8 @@ fun MovieDetailsScreen(
         }
     }
     val playTorrent = remember(playbackManager, movie.id, playInOtherApp) {
-        { link: String, title: String, file: TorrentVideoFile?, startMs: Long? ->
+        { request: PlayRequest ->
+            val (link, title, file, startMs) = request
             playbackGeneration += 1
             val generation = playbackGeneration
             playbackJob?.cancel()
@@ -394,6 +407,7 @@ fun MovieDetailsScreen(
                         // Asked only once the file is known: a torrent can turn out to be a pack,
                         // and then the position belongs to whichever episode gets chosen.
                         val itemKey = when {
+                            request.itemKey != null -> request.itemKey
                             file != null -> PlaybackProgress.itemKey(file, isSeries = true)
                             result is PlaybackResult.Stream ->
                                 PlaybackProgress.itemKey(title, movie.isSeries)
@@ -404,7 +418,7 @@ fun MovieDetailsScreen(
                             currentProgress.firstOrNull { it.itemKey == key }?.resumePositionMs
                         }
                         if (result is PlaybackResult.Stream && startMs == null && resumeMs != null) {
-                            resumeOffer = ResumeOffer(link, title, file, resumeMs)
+                            resumeOffer = ResumeOffer(request, resumeMs)
                         } else if (result is PlaybackResult.Stream && itemKey != null) {
                             val started = PlaybackProgress(
                                 contentId = movie.id,
@@ -420,11 +434,13 @@ fun MovieDetailsScreen(
                             viewModel.addToHistory(movie)
                             viewModel.recordPlaybackStart(started, startMs ?: 0L)
                             onTriggerPlayback()
+                            // A continued film keeps its own name, not the one of the file.
+                            val playerTitle = if (request.itemKey == "") title else result.title
                             PlayerRelayActivity.start(
-                                context, result.url, result.title, startMs ?: 0L, started,
+                                context, result.url, playerTitle, startMs ?: 0L, started,
                             )
                         } else {
-                            pendingPlayback = PendingPlayback(link, title, file, startMs, result)
+                            pendingPlayback = PendingPlayback(request, result)
                         }
                     } finally {
                         if (generation == playbackGeneration) isProcessingTorrserver = false
@@ -434,15 +450,48 @@ fun MovieDetailsScreen(
         }
     }
     val onAddMagnetAndPlayStable = remember(playTorrent) {
-        { link: String, title: String -> playTorrent(link, title, null, null) }
+        { link: String, title: String -> playTorrent(PlayRequest(link, title)) }
+    }
+
+    // The torrent and file last played, from the saved position.
+    val resumable = remember(progress) { ContinueWatching.resumable(progress) }
+    val continueWatching = remember(playTorrent, resumable) {
+        resumable?.let { last ->
+            {
+                playTorrent(
+                    PlayRequest(
+                        link = "magnet:?xt=urn:btih:${last.infoHash}",
+                        title = movie.title.orEmpty(),
+                        file = TorrentVideoFile(last.fileId, last.fileName, 0L),
+                        startMs = last.resumePositionMs,
+                        itemKey = last.itemKey,
+                    ),
+                )
+            }
+        }
+    }
+    LaunchedEffect(continueWatching) {
+        // Without a TorrServer it would open another app, which nobody asked for.
+        if (continueWatching != null && playbackManager != null && viewModel.consumeResume(movie.id)) {
+            continueWatching()
+        }
+    }
+
+    if (showDescription) {
+        DescriptionDialog(
+            title = movie.title.orEmpty(),
+            text = info?.overview.orEmpty(),
+            s = s,
+            onDismiss = { showDescription = false },
+        )
     }
 
     resumeOffer?.let { offer ->
         ResumeDialog(
             positionMs = offer.positionMs,
             s = s,
-            onResume = { playTorrent(offer.link, offer.title, offer.file, offer.positionMs) },
-            onStartOver = { playTorrent(offer.link, offer.title, offer.file, 0L) },
+            onResume = { playTorrent(offer.request.copy(startMs = offer.positionMs)) },
+            onStartOver = { playTorrent(offer.request.copy(startMs = 0L)) },
             onDismiss = { resumeOffer = null },
         )
     }
@@ -453,16 +502,17 @@ fun MovieDetailsScreen(
                 files = result.files,
                 s = s,
                 progress = progress,
-                onSelect = { file -> playTorrent(pending.link, pending.title, file, null) },
+                episodeNames = { season -> viewModel.episodeNames(movie, season) },
+                onSelect = { file -> playTorrent(pending.request.copy(file = file)) },
                 onDismiss = { pendingPlayback = null },
             )
             is PlaybackResult.Failed -> PlaybackFailureDialog(
                 reason = result.reason,
                 s = s,
-                onRetry = { playTorrent(pending.link, pending.title, pending.file, pending.startMs) },
+                onRetry = { playTorrent(pending.request) },
                 onOpenElsewhere = {
                     pendingPlayback = null
-                    playInOtherApp(pending.link, pending.title)
+                    playInOtherApp(pending.request.link, pending.request.title)
                 },
                 onDismiss = { pendingPlayback = null },
             )
@@ -476,7 +526,10 @@ fun MovieDetailsScreen(
     }
 
     DisposableEffect(movie.id) {
-        onDispose { playbackJob?.cancel() }
+        onDispose {
+            playbackJob?.cancel()
+            viewModel.requestResume(null)
+        }
     }
 
     // ── Focus arbitration ─────────────────────────────────────────────────────
@@ -500,7 +553,12 @@ fun MovieDetailsScreen(
         aggUiState.isEmptyResult,
         aggUiState.sourceErrors,
         aggUiState.totalResultsCount,
+        openingSeason,
+        isWindowFocused,
     ) {
+        // Opened from the home screen, the results may be ready before the window is.
+        // Android would then give the focus to the first button instead.
+        if (!isWindowFocused) return@LaunchedEffect
         if (unifiedTorrents.isNotEmpty()) {
             // Results are on screen, so the first row is the only correct landing spot,
             // even while other sources are still streaming in.
@@ -615,7 +673,8 @@ fun MovieDetailsScreen(
                     // Fact row: year · ★ rating, then the genres on their own line.
                     val year = movie.year?.takeIf { it > 0 }?.toString()
                     val rating = movie.rating?.takeIf { it > 0.0 }
-                    if (year != null || rating != null) {
+                    val runtime = info?.runtimeMinutes
+                    if (year != null || rating != null || runtime != null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (year != null) {
                                 Box(
@@ -655,6 +714,16 @@ fun MovieDetailsScreen(
                                     lineHeight = 16.sp,
                                 )
                             }
+                            if (runtime != null) {
+                                if (year != null || rating != null) Spacer(Modifier.width(8.dp))
+                                Text(
+                                    formatRuntime(runtime),
+                                    color = Grey,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     movie.genres?.takeIf { it.isNotEmpty() }?.let { genres ->
@@ -669,7 +738,27 @@ fun MovieDetailsScreen(
                         )
                     }
 
+                    info?.overview?.let { overview ->
+                        Spacer(Modifier.height(8.dp))
+                        DescriptionPreview(overview) { showDescription = true }
+                    }
+
                     Spacer(Modifier.height(12.dp))
+
+                    if (resumable != null && continueWatching != null) {
+                        val position = formatPosition(resumable.positionMs)
+                        NetflixHeaderButton(
+                            text = resumable.episode?.let { (season, episode) ->
+                                "S$season E$episode · $position"
+                            } ?: s.resumeFrom.format(position),
+                            icon = Icons.Default.PlayArrow,
+                            onClick = continueWatching,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = s.resumeFrom.format(position) },
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
 
                     NetflixHeaderButton(
                         text = if (isFavorite) s.removeFromMyList else s.addToMyList,
@@ -793,6 +882,9 @@ fun MovieDetailsScreen(
                     onAddMagnetAndPlay = onAddMagnetAndPlayStable,
                     onOpenBrowser = onOpenBrowser,
                     isSeries = movie.isSeries,
+                    currentSeason = openingSeason,
+                    progress = progress,
+                    episodeNames = { season -> viewModel.episodeNames(movie, season) },
             )
                 }
             }
@@ -887,6 +979,10 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
     onOpenBrowser: (String) -> Unit,
     /** Series get season chips and episode groups; movies keep the flat list. */
     isSeries: Boolean = false,
+    /** The season being watched; the list opens on it. */
+    currentSeason: Int? = null,
+    progress: List<PlaybackProgress> = emptyList(),
+    episodeNames: suspend (Int) -> Map<Int, String> = { emptyMap() },
 ) {
     Column(modifier = Modifier.weight(1f)) {
         var showSortMenu by remember { mutableStateOf(value = false) }
@@ -899,18 +995,28 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
         val hasOtherReleases = remember(unifiedTorrents, seasons) {
             seasons.isNotEmpty() && SeasonGrouping.hasOther(unifiedTorrents)
         }
-        val effectiveSeason = remember(unifiedTorrents, seasons, seasonFilter) {
+        val effectiveSeason = remember(unifiedTorrents, seasons, seasonFilter, currentSeason) {
             if (seasons.isEmpty()) {
                 SeasonFilter.All
             } else {
                 SeasonGrouping.resolve(
                     unifiedTorrents,
-                    seasonFilter ?: SeasonGrouping.defaultFilter(unifiedTorrents),
+                    seasonFilter ?: SeasonGrouping.defaultFilter(unifiedTorrents, currentSeason),
                 )
             }
         }
         val listEntries = remember(unifiedTorrents, effectiveSeason) {
             SeasonGrouping.entries(unifiedTorrents, effectiveSeason)
+        }
+        val seasonNumber = (effectiveSeason as? SeasonFilter.Season)?.number
+        val names by produceState(emptyMap<Int, String>(), seasonNumber, s) {
+            value = emptyMap()
+            if (seasonNumber != null) value = episodeNames(seasonNumber)
+        }
+        val watchedEpisodes = remember(progress, seasonNumber) {
+            progress.mapNotNullTo(HashSet()) { row ->
+                row.episode?.takeIf { row.finished && it.first == seasonNumber }?.second
+            }
         }
         // A new season starts at its top, not at the scroll offset of the previous one.
         LaunchedEffect(effectiveSeason) {
@@ -1197,7 +1303,14 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                 ) { entry ->
                     if (entry is SeasonListEntry.Header) {
                         EpisodeHeader(
-                            text = if (entry.episode == 0) s.fullSeason else s.episodeLabel.format(entry.episode),
+                            text = when {
+                                entry.episode == 0 -> s.fullSeason
+                                else -> listOfNotNull(
+                                    s.episodeLabel.format(entry.episode),
+                                    names[entry.episode],
+                                ).joinToString(" · ")
+                            },
+                            watchedLabel = s.watched.takeIf { entry.episode in watchedEpisodes },
                         )
                         return@items
                     }
@@ -1221,9 +1334,38 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
     }
 }
 
+private fun formatRuntime(minutes: Int): String =
+    if (minutes >= 60) "${minutes / 60}h ${minutes % 60}m" else "${minutes}m"
+
+/** The start of the description; OK opens all of it. */
+@Composable
+private fun DescriptionPreview(text: String, onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    Text(
+        text = text,
+        color = if (isFocused) Color.Black else TextPrimary,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        maxLines = 4,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (isFocused) Color.White else Color.Transparent)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(4.dp),
+    )
+}
+
 /** Section title inside a season ("Full season", "Episode 3"). Not a focus target. */
 @Composable
-private fun EpisodeHeader(text: String) {
+private fun EpisodeHeader(text: String, watchedLabel: String? = null) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1237,7 +1379,19 @@ private fun EpisodeHeader(text: String) {
             fontSize = 13.sp,
             lineHeight = 15.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
+        if (watchedLabel != null) {
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = watchedLabel,
+                tint = Grey,
+                modifier = Modifier.size(14.dp),
+            )
+        }
         Spacer(Modifier.width(12.dp))
         Box(
             Modifier

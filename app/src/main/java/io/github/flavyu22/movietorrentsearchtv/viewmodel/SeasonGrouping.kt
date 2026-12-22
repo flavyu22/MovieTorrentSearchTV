@@ -81,9 +81,12 @@ object SeasonGrouping {
     fun hasOther(rows: List<UnifiedTorrent>): Boolean =
         rows.any { slot(it) == null }
 
-    /** Lands on the first season, like a streaming app; falls back to everything. */
-    fun defaultFilter(rows: List<UnifiedTorrent>): SeasonFilter =
-        seasons(rows).firstOrNull()?.let(SeasonFilter::Season) ?: SeasonFilter.All
+    /** Lands on the season being watched ([current]) or the first; falls back to everything. */
+    fun defaultFilter(rows: List<UnifiedTorrent>, current: Int? = null): SeasonFilter {
+        val seasons = seasons(rows)
+        val season = current?.takeIf { it in seasons } ?: seasons.firstOrNull()
+        return season?.let(SeasonFilter::Season) ?: SeasonFilter.All
+    }
 
     /**
      * The entries to render for [filter]. A season that disappeared (filters changed) is

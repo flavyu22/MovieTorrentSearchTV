@@ -45,6 +45,7 @@ class LibraryRepository @VisibleForTesting internal constructor(
 
     val history: Flow<List<Movie>> = observe(HISTORY)
     val myList: Flow<List<Movie>> = observe(MY_LIST)
+    val allProgress: Flow<List<PlaybackProgress>> = prepared { dao.observeAllProgress() }
 
     fun progress(contentId: Long): Flow<List<PlaybackProgress>> =
         prepared { dao.observeProgress(contentId) }

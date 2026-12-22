@@ -3,6 +3,7 @@ package io.github.flavyu22.movietorrentsearchtv.data.library
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import io.github.flavyu22.movietorrentsearchtv.playback.PreferredPlayerStore
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -64,16 +65,13 @@ internal class LibraryBackupFiles(private val context: Context) {
         private const val PREFIX = "movietorrent-backup-"
         private const val SUFFIX = ".json"
 
-        /** Android TV answers file-picker intents with a stub that only says "not available". */
-        private const val TV_STUB_PACKAGE = "frameworkpackagestubs"
-
         fun hasFilePicker(context: Context): Boolean =
             listOf(Intent.ACTION_CREATE_DOCUMENT, Intent.ACTION_OPEN_DOCUMENT).all { action ->
                 val handler = Intent(action)
                     .addCategory(Intent.CATEGORY_OPENABLE)
                     .setType(MIME_TYPE)
                     .resolveActivity(context.packageManager)
-                handler != null && !handler.packageName.contains(TV_STUB_PACKAGE)
+                handler != null && !PreferredPlayerStore.isTvStub(handler.packageName)
             }
     }
 }

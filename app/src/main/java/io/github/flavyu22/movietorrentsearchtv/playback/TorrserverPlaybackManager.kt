@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.util.Log
 import android.widget.Toast
 import androidx.core.net.toUri
@@ -546,6 +547,11 @@ object PlaybackIntentHelper {
 
         // 3. Nicio preferință și niciun player cunoscut — arată chooser-ul
         return try {
+            val players = activity.packageManager
+                .queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            if (players.isNotEmpty() && players.all { PreferredPlayerStore.isTvStub(it.activityInfo.packageName) }) {
+                throw ActivityNotFoundException()
+            }
             launch(createAppChooser(activity, intent, strings.playWith, PreferredPlayerStore.TYPE_VIDEO))
             true
         } catch (failure: ActivityNotFoundException) {

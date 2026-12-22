@@ -17,7 +17,9 @@ import io.github.flavyu22.movietorrentsearchtv.data.library.LibraryBackupFiles
 import io.github.flavyu22.movietorrentsearchtv.data.library.LibraryRepository
 import io.github.flavyu22.movietorrentsearchtv.data.library.PlaybackProgress
 import io.github.flavyu22.movietorrentsearchtv.data.scraper.ytsMirrorPool
+import io.github.flavyu22.movietorrentsearchtv.data.metadata.TitleInfoRepository
 import io.github.flavyu22.movietorrentsearchtv.model.Movie
+import io.github.flavyu22.movietorrentsearchtv.model.TitleInfo
 import io.github.flavyu22.movietorrentsearchtv.model.TmdbSeries
 import io.github.flavyu22.movietorrentsearchtv.model.TmdbSeriesResponse
 import io.github.flavyu22.movietorrentsearchtv.model.Torrent
@@ -47,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -106,6 +109,7 @@ class MovieViewModel(
     private val settingsPrefs = application.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
     private val appPrefs = application.getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
     private val library = LibraryRepository.get(application)
+    private val titleInfos = TitleInfoRepository.get(application)
     private val selectionPrefs = application.getSharedPreferences(SELECTION_PREFS, Context.MODE_PRIVATE)
     private val searchHistoryPrefs = application.getSharedPreferences(SEARCH_HISTORY_PREFS, Context.MODE_PRIVATE)
     private val apiService by lazy { RetrofitClient.getInstance(application) }
@@ -723,6 +727,26 @@ class MovieViewModel(
     }
 
     fun clearHistory() = library.clearHistory()
+
+    /** A title of the history or of My List, waiting for the database if needed. */
+    suspend fun libraryMovie(contentId: Long): Movie? =
+        library.history.first().firstOrNull { it.id == contentId }
+            ?: library.myList.first().firstOrNull { it.id == contentId }
+
+    suspend fun titleInfo(movie: Movie): TitleInfo? = titleInfos.info(movie)
+
+    suspend fun episodeNames(movie: Movie, season: Int): Map<Int, String> =
+        titleInfos.episodeNames(movie, season)
+
+    private var resumeOnOpen: Long? = null
+
+    /** The details page of [contentId] continues the playback by itself, once. */
+    fun requestResume(contentId: Long?) {
+        resumeOnOpen = contentId
+    }
+
+    fun consumeResume(contentId: Long): Boolean =
+        (resumeOnOpen == contentId).also { if (it) resumeOnOpen = null }
 
     fun playbackProgress(contentId: Long): Flow<List<PlaybackProgress>> = library.progress(contentId)
 
