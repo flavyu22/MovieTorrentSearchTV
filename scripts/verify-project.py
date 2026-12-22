@@ -173,11 +173,11 @@ versions = read(ROOT / "gradle/libs.versions.toml")
 # again. Bump the pin deliberately after re-verifying a newer stable release.
 if re.search(r'(?im)^agp\s*=\s*"[^"]*(?:alpha|beta|rc)', versions):
     fail("Android Gradle Plugin must not use a preview version for production")
-if re.search(r'(?im)^agp\s*=\s*"9\.4\.0"$', versions) is None:
-    fail("AGP must stay pinned to the verified stable 9.4.0 toolchain")
+if re.search(r'(?im)^agp\s*=\s*"9\.5\.1"$', versions) is None:
+    fail("AGP must stay pinned to the verified stable 9.5.1 toolchain")
 wrapper = read(ROOT / "gradle/wrapper/gradle-wrapper.properties")
-if "gradle-9.7.1-bin.zip" not in wrapper:
-    fail("Gradle wrapper is not pinned to 9.7.1")
+if "gradle-9.9.1-bin.zip" not in wrapper:
+    fail("Gradle wrapper is not pinned to 9.9.1")
 checksum = re.search(r"(?m)^distributionSha256Sum=([a-f0-9]{64})$", wrapper)
 if checksum is None:
     fail("Gradle wrapper SHA-256 checksum is missing or malformed")
@@ -223,10 +223,16 @@ for token in (
     "persistSelectedMovie",
     "isFavoritesMode",
     "MAX_CATALOGUE_PAGE = 500",
+):
+    if token not in movie_view_model:
+        fail(f"Android TV catalogue/collection guard missing: {token}")
+
+catalogue = read(ROOT / "app/src/main/java/io/github/flavyu22/movietorrentsearchtv/repository/CatalogueRepository.kt")
+for token in (
     ".filter { Mapper.matchesTmdbFilters(it, state, true) }",
     ".filter { Mapper.matchesTmdbFilters(it, state, false) }",
 ):
-    if token not in movie_view_model:
+    if token not in catalogue:
         fail(f"Android TV catalogue/collection guard missing: {token}")
 
 
@@ -244,10 +250,11 @@ for token in (
     if token not in main_activity:
         fail(f"MainActivity background exit-event collection guard missing: {token}")
 
-home_screen = read(ROOT / "app/src/main/java/io/github/flavyu22/movietorrentsearchtv/ui/screens/HomeScreen.kt")
-if "manager?.memoryClass ?: 256" not in home_screen:
+movie_grid = read(ROOT / "app/src/main/java/io/github/flavyu22/movietorrentsearchtv/ui/screens/MovieGrid.kt")
+home_header = read(ROOT / "app/src/main/java/io/github/flavyu22/movietorrentsearchtv/ui/screens/HomeHeader.kt")
+if "manager?.memoryClass ?: 256" not in movie_grid:
     fail("Home poster preloading must detect constrained memoryClass devices")
-if "showQuality = false; showRating = false" not in home_screen:
+if "showQuality = false; showRating = false" not in home_header:
     fail("Home filter menus must close competing rating popups")
 
 movie_details = read(ROOT / "app/src/main/java/io/github/flavyu22/movietorrentsearchtv/ui/screens/MovieDetailsScreen.kt")
@@ -363,7 +370,8 @@ else:
         fail("update.json is missing a well-formed 64-hex sha256")
     if size is None:
         fail("update.json is missing an integer sizeBytes")
-    if staged_manifest.is_file() and staged_apk.is_file():
+    # Absent on a clean checkout, such as CI.
+    if staged_dir is not None and staged_manifest.is_file() and staged_apk.is_file():
         # The staged release is the source of truth for what the release actually serves.
         staged_sha = re.search(r'"sha256"\s*:\s*"([0-9a-f]{64})"', read(staged_manifest))
         if staged_sha is not None and sha is not None and staged_sha.group(1) != sha.group(1):

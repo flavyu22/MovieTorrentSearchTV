@@ -19,6 +19,7 @@ import io.github.flavyu22.movietorrentsearchtv.model.AppStrings
 import io.github.flavyu22.movietorrentsearchtv.model.Translations
 import io.github.flavyu22.movietorrentsearchtv.security.MagnetLinkValidator
 import io.github.flavyu22.movietorrentsearchtv.security.SecurityUtils
+import io.github.flavyu22.movietorrentsearchtv.security.UptimeClock
 import io.github.flavyu22.movietorrentsearchtv.security.SessionLockPolicy
 import io.github.flavyu22.movietorrentsearchtv.security.UpdateManifestUrlPolicy
 import io.github.flavyu22.movietorrentsearchtv.security.UpdateUrlPolicy
@@ -169,7 +170,7 @@ class AppViewModel(
     /** Configures the first local credential or verifies the existing credential. */
     fun submitCredential(profileName: String, secret: String) {
         if (_authState.value is AuthState.Authenticating) return
-        val remaining = SecurityUtils.remainingLockoutMs(authPreferences)
+        val remaining = SecurityUtils.remainingLockoutMs(authPreferences, UptimeClock.now(context))
         if (remaining > 0L) {
             showLockout(remaining)
             return
@@ -179,7 +180,9 @@ class AppViewModel(
         authenticationJob = viewModelScope.launch {
             _authState.value = AuthState.Authenticating
             val result = withContext(Dispatchers.Default) {
-                SecurityUtils.authenticateOrCreate(authPreferences, profileName, secret)
+                SecurityUtils.authenticateOrCreate(authPreferences, profileName, secret) {
+                    UptimeClock.now(context)
+                }
             }
             if (!isActive) return@launch
 
@@ -519,7 +522,7 @@ class AppViewModel(
     }
 
     private fun resumeLockoutTickerIfNeeded() {
-        val remaining = SecurityUtils.remainingLockoutMs(authPreferences)
+        val remaining = SecurityUtils.remainingLockoutMs(authPreferences, UptimeClock.now(context))
         if (remaining > 0L) showLockout(remaining)
     }
 
@@ -528,7 +531,7 @@ class AppViewModel(
         _authState.value = AuthState.Locked(millisecondsToSeconds(initialRemainingMs))
         lockoutTickerJob = viewModelScope.launch {
             while (isActive) {
-                val remaining = SecurityUtils.remainingLockoutMs(authPreferences)
+                val remaining = SecurityUtils.remainingLockoutMs(authPreferences, UptimeClock.now(context))
                 if (remaining <= 0L) {
                     _authState.value = AuthState.Idle
                     return@launch

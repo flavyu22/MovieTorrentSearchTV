@@ -35,7 +35,10 @@ object SecurityUtils {
     private const val KEY_ALGORITHM = "credential_algorithm"
     private const val KEY_ITERATIONS = "credential_iterations"
     private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
-    private const val KEY_LOCKED_UNTIL = "locked_until_epoch_ms"
+    private const val KEY_LOCKED_AT = "locked_at_elapsed_ms"
+    private const val KEY_LOCK_BOOT = "locked_at_boot_count"
+    private const val KEY_LOCK_DURATION = "lock_duration_ms"
+    private const val KEY_LEGACY_LOCKED_UNTIL = "locked_until_epoch_ms"
     private const val KEY_LEGACY_REMOVED = "legacy_credentials_removed"
 
     private const val CREDENTIAL_VERSION = 1
@@ -93,8 +96,14 @@ object SecurityUtils {
 
     fun remainingLockoutMs(
         preferences: SharedPreferences,
-        nowEpochMs: Long = System.currentTimeMillis(),
-    ): Long = (preferences.getLong(KEY_LOCKED_UNTIL, 0L) - nowEpochMs).coerceAtLeast(0L)
+        now: UptimeClock,
+    ): Long = PinLockout(
+        startedAt = UptimeClock(
+            elapsedMs = preferences.getLong(KEY_LOCKED_AT, 0L),
+            bootCount = preferences.getInt(KEY_LOCK_BOOT, 0),
+        ),
+        durationMs = preferences.getLong(KEY_LOCK_DURATION, 0L).coerceAtMost(MAX_LOCKOUT_MS),
+    ).remainingMs(now)
 
     /**
      * Creates the first local credential, or authenticates against the existing one.
@@ -105,7 +114,7 @@ object SecurityUtils {
         preferences: SharedPreferences,
         profileName: String,
         secret: String,
-        nowEpochMs: Long = System.currentTimeMillis(),
+        clock: () -> UptimeClock,
     ): AuthenticationResult = synchronized(this) {
         val normalizedProfile = normalizeProfile(profileName)
         if (!isValidInput(normalizedProfile, secret)) {
@@ -119,7 +128,7 @@ object SecurityUtils {
             return@synchronized createCredential(preferences, normalizedProfile, secret)
         }
 
-        val remaining = remainingLockoutMs(preferences, nowEpochMs)
+        val remaining = remainingLockoutMs(preferences, clock())
         if (remaining > 0L) {
             return@synchronized AuthenticationResult.Locked(remaining)
         }
@@ -139,7 +148,7 @@ object SecurityUtils {
         if (MessageDigest.isEqual(actual, expected)) {
             preferences.edit(commit = true) {
                 remove(KEY_FAILED_ATTEMPTS)
-                remove(KEY_LOCKED_UNTIL)
+                removeLockout()
                 // commit() is deliberate: the lockout counters must be on disk before the
                 // next authentication attempt is served, so the attempt history cannot be
                 // lost to an in-flight apply() when the process is killed.
@@ -152,7 +161,12 @@ object SecurityUtils {
         val delayMs = lockoutForAttempt(failedAttempts)
         preferences.edit(commit = true) {
             putInt(KEY_FAILED_ATTEMPTS, failedAttempts)
-            putLong(KEY_LOCKED_UNTIL, nowEpochMs + delayMs)
+            // Read after the slow key derivation, so the wait is as long as announced.
+            val now = clock()
+            putLong(KEY_LOCKED_AT, now.elapsedMs)
+            putInt(KEY_LOCK_BOOT, now.bootCount)
+            putLong(KEY_LOCK_DURATION, delayMs)
+            remove(KEY_LEGACY_LOCKED_UNTIL)
             // commit() is deliberate: a lost write here would reset the failed-attempt
             // counter and let an attacker brute-force the local PIN without lockout.
         }
@@ -178,7 +192,7 @@ object SecurityUtils {
             .putString(KEY_ALGORITHM, algorithm)
             .putInt(KEY_ITERATIONS, PBKDF2_ITERATIONS)
             .remove(KEY_FAILED_ATTEMPTS)
-            .remove(KEY_LOCKED_UNTIL)
+            .removeLockout()
             .commit()
 
         return if (saved) AuthenticationResult.Success(credentialCreated = true)
@@ -226,6 +240,12 @@ object SecurityUtils {
             preferences.contains(KEY_VERIFIER) ||
             preferences.contains(KEY_ALGORITHM) ||
             preferences.contains(KEY_ITERATIONS)
+
+    private fun SharedPreferences.Editor.removeLockout(): SharedPreferences.Editor =
+        remove(KEY_LOCKED_AT)
+            .remove(KEY_LOCK_BOOT)
+            .remove(KEY_LOCK_DURATION)
+            .remove(KEY_LEGACY_LOCKED_UNTIL)
 
     private fun lockoutForAttempt(failedAttempts: Int): Long {
         if (failedAttempts < 3) return 0L

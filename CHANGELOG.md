@@ -38,6 +38,12 @@
 - **A film and a series with the same TMDB number were one title** in My List and the history.
   Series now have their own ids; saved lists are converted.
 - **One press erased My List or the history.** Both now ask first.
+- **Browsing skipped up to 40 films per page.** YTS and TMDB return up to 88 together, but only 48
+  were shown and the next page moved on. A page now shows all of them.
+- **The wait after wrong PINs followed the clock of the TV**, so changing the date ended it or made
+  it last for years. It now counts uptime; a restart begins the wait again.
+- **CI and the release workflow could not pass**: the repository check crashed without a local
+  release folder and expected older AGP and Gradle versions.
 - **Without a video player, Android TV's empty stub was remembered as the player**, so one
   installed later never opened. The stub is now ignored, also when an older version saved it, and
   the "install a player" message is shown. Players that accept only `http` links are now found.
@@ -79,6 +85,13 @@
   starting the largest file.
 - **Password-protected TorrServer.** The login is stored per server address, private to the app and
   outside backups, and is never put in the link given to the external player.
+
+### Changed
+
+- **The release workflow runs all tests and lint** before the signing key is restored.
+- The largest files are split without behaviour changes: the catalogue loading left
+  `MovieViewModel` for `CatalogueRepository`, and the torrent list, film grid, home header and
+  settings dialogs have their own files.
 
 ## Unreleased — 2026-11-26
 
