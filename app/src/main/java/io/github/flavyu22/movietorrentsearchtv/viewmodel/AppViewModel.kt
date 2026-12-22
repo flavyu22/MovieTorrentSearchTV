@@ -78,10 +78,9 @@ class AppViewModel(
         SecurityUtils.savedProfileName(authPreferences),
     )
     private val _authState = MutableStateFlow<AuthState>(AuthState.Idle)
+    /** The user's own key, or blank while the built-in one is used; that one is never shown. */
     private val _tmdbApiKey = MutableStateFlow(
-        appPreferences.getString(TMDB_API_KEY_KEY, null)
-            ?.takeIf(String::isNotBlank)
-            ?: BuildConfig.TMDB_API_KEY,
+        ownTmdbKey(appPreferences.getString(TMDB_API_KEY_KEY, null), BuildConfig.TMDB_API_KEY),
     )
 
     private val _titleRequest = MutableStateFlow<TitleRequest?>(null)
@@ -109,6 +108,10 @@ class AppViewModel(
     private val apiService: MovieApiService by lazy { RetrofitClient.getInstance(context) }
 
     init {
+        // Drop a stored copy of the built-in key, or it would outlive a change of that key.
+        if (_tmdbApiKey.value.isEmpty() && appPreferences.contains(TMDB_API_KEY_KEY)) {
+            appPreferences.edit { remove(TMDB_API_KEY_KEY) }
+        }
         // Remove the older unsafe persistent session key written by versions <= 1.9.2.
         // The current LOGGED_IN_SESSION_KEY is left intact and restored above so a cold
         // start does not re-lock the profile; it is cleared when the user logs out.
@@ -253,13 +256,13 @@ class AppViewModel(
     }
 
     fun saveTmdbApiKey(key: String) {
-        val trimmed = key.trim()
+        val trimmed = ownTmdbKey(key, BuildConfig.TMDB_API_KEY)
         if (trimmed.length > 128) return
         if (trimmed.isEmpty()) {
             // An emptied field means "use the built-in key again". Persisting the empty
             // string instead shadowed BuildConfig.TMDB_API_KEY for good, leaving the app
             // without a TMDB catalogue although a working key shipped with the build.
-            _tmdbApiKey.value = BuildConfig.TMDB_API_KEY
+            _tmdbApiKey.value = ""
             appPreferences.edit { remove(TMDB_API_KEY_KEY) }
             return
         }
@@ -617,6 +620,10 @@ class AppViewModel(
         private val SHA256 = Regex("[a-fA-F0-9]{64}")
     }
 }
+
+/** Saving the dialog unchanged used to store the built-in key, so such a copy counts as none. */
+internal fun ownTmdbKey(stored: String?, builtIn: String): String =
+    stored?.trim().orEmpty().takeUnless { it == builtIn.trim() }.orEmpty()
 
 class AppViewModelFactory(
     private val authPreferences: SharedPreferences,

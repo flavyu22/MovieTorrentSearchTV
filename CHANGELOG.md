@@ -38,6 +38,8 @@
 - **A film and a series with the same TMDB number were one title** in My List and the history.
   Series now have their own ids; saved lists are converted.
 - **One press erased My List or the history.** Both now ask first.
+- **The TMDB settings showed the built-in key** to anyone who opened them. The field now holds only
+  a key you entered yourself; empty means the built-in one is in use.
 - **Browsing skipped up to 40 films per page.** YTS and TMDB return up to 88 together, but only 48
   were shown and the next page moved on. A page now shows all of them.
 - **The wait after wrong PINs followed the clock of the TV**, so changing the date ended it or made
