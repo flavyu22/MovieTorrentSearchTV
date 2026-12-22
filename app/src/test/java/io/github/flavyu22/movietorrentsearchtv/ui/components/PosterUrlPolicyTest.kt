@@ -55,4 +55,13 @@ class PosterUrlPolicyTest {
         )
     }
 
+    @Test
+    fun acceptsCurrentYtsCoverHosts() {
+        // As of 2026-11 the YTS API returns covers on yts.pw, which redirects to img.yts.pw.
+        listOf(
+            "https://yts.pw/assets/images/movies/example_2026/medium-cover.jpg",
+            "https://img.yts.pw/assets/images/movies/example_2026/medium-cover.jpg",
+        ).forEach { url -> assertEquals(url, validatedPosterUrl(url)) }
+        assertNull(validatedPosterUrl("https://notyts.pw/medium-cover.jpg"))
+    }
 }

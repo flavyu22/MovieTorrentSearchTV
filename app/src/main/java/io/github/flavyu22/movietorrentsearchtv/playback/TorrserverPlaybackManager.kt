@@ -1,6 +1,7 @@
 package io.github.flavyu22.movietorrentsearchtv.playback
 
 import android.app.PendingIntent
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -38,15 +39,36 @@ import kotlin.coroutines.resumeWithException
 
 // ─── Rezultat playback ─────────────────────────────────────────────────────────
 sealed class PlaybackResult {
-    data class Stream(val url: String, val title: String) : PlaybackResult()
-    data class Fallback(val magnetUrl: String, val title: String) : PlaybackResult()
-    data class Error(val message: String, val magnetUrl: String, val title: String) : PlaybackResult()
+    data class Stream(
+        val url: String,
+        val title: String,
+        val infoHash: String,
+        val file: TorrentVideoFile,
+    ) : PlaybackResult()
+
+    /** The torrent holds several episodes; resolve again with the id of the chosen file. */
+    data class ChooseFile(val files: List<TorrentVideoFile>) : PlaybackResult()
+
+    data class Failed(val reason: PlaybackFailure) : PlaybackResult()
+}
+
+/** Why TorrServer could not play a torrent. */
+enum class PlaybackFailure {
+    SERVER_UNREACHABLE,
+    AUTH_REQUIRED,
+    SERVER_ERROR,
+
+    /** No peer sent the file list in time. */
+    NO_PEERS,
+    NO_VIDEO_FILE,
 }
 
 // ─── Manager separat de Composable — testabil, curat ──────────────────────────
 class TorrserverPlaybackManager(
     private val baseUrl: String,
     private val client: OkHttpClient = defaultClient(),
+    /** `Authorization` header for a password-protected server; never part of the stream URL. */
+    private val authorization: String? = null,
 ) {
     private val normalizedBaseUrl = TorrserverEndpoint.normalize(baseUrl).orEmpty()
 
@@ -93,32 +115,42 @@ class TorrserverPlaybackManager(
      * Adaugă magnetul în Torrserver și construiește URL stream.
      * Rulează pe Dispatchers.IO — nu bloca Main thread.
      *
-     * @return [PlaybackResult] — stream URL dacă reușit, fallback altfel
+     * @param isSeries a torrent with several videos is then a pack to choose an episode from
+     * @param fileId the file picked from an earlier [PlaybackResult.ChooseFile]. The torrent is
+     * added again, because the server may have dropped it while the list was open.
      */
     suspend fun resolveStream(
         link: String,
         title: String,
         fallbackInfoHash: String? = null,
+        isSeries: Boolean = false,
+        fileId: Int? = null,
     ): PlaybackResult = try {
         withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            withContext(Dispatchers.IO) { resolveWithinBudget(link, title, fallbackInfoHash) }
-        } ?: PlaybackResult.Fallback(link, title)
+            withContext(Dispatchers.IO) {
+                resolveWithinBudget(link, title, fallbackInfoHash, isSeries, fileId)
+            }
+        } ?: PlaybackResult.Failed(PlaybackFailure.NO_PEERS)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
-        PlaybackResult.Error("", link, title)
+        PlaybackResult.Failed(PlaybackFailure.SERVER_ERROR)
     }
 
     private suspend fun resolveWithinBudget(
         link: String,
         title: String,
-        fallbackInfoHash: String?
+        fallbackInfoHash: String?,
+        isSeries: Boolean,
+        fileId: Int?,
     ): PlaybackResult {
-        val fallback = PlaybackResult.Fallback(link, title)
-        if (normalizedBaseUrl.isBlank() || link.length !in 1..MAX_LINK_LENGTH) return fallback
+        val unreachable = PlaybackResult.Failed(PlaybackFailure.SERVER_UNREACHABLE)
+        val rejected = PlaybackResult.Failed(PlaybackFailure.SERVER_ERROR)
+        if (normalizedBaseUrl.isBlank()) return unreachable
+        if (link.length !in 1..MAX_LINK_LENGTH) return rejected
         // Limita bugetului extern (`withTimeoutOrNull(RESOLVE_TIMEOUT_MS)` din `resolveStream`).
         // Warm-up-ul se dimensionează după ce a mai rămas din ea, ca un timeout extern să nu
-        // poată transforma un URL deja valid în fallback.
+        // poată transforma un URL deja valid în eroare.
         val budgetDeadlineNanos =
             System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RESOLVE_TIMEOUT_MS)
         val suppliedHash = normalizeInfoHash(fallbackInfoHash) ?: extractInfoHash(link)
@@ -132,9 +164,9 @@ class TorrserverPlaybackManager(
         val addResponse = try {
             executeBounded(addRequest)
         } catch (_: IOException) {
-            return fallback
+            return unreachable
         }
-        if (addResponse.code !in 200..299) return fallback
+        if (addResponse.code !in 200..299) return httpFailure(addResponse.code)
 
         val serverHash = try {
             JsonParser.parseString(addResponse.body).asJsonObject
@@ -143,7 +175,7 @@ class TorrserverPlaybackManager(
         } catch (_: RuntimeException) {
             null
         }
-        val infoHash = serverHash ?: suppliedHash ?: return fallback
+        val infoHash = serverHash ?: suppliedHash ?: return rejected
         val getBody = JsonObject().apply {
             addProperty("action", "get")
             addProperty("hash", infoHash)
@@ -155,34 +187,50 @@ class TorrserverPlaybackManager(
                 executeBounded(jsonPost("$normalizedBaseUrl/torrents", getBody))
             } catch (_: IOException) {
                 consecutiveFailures++
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return fallback
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return unreachable
                 delay(POLL_INTERVAL_MS)
                 continue
             }
 
             if (response.code !in 200..299) {
-                if (response.code in TERMINAL_HTTP_CODES) return fallback
+                if (response.code in TERMINAL_HTTP_CODES) return httpFailure(response.code)
                 consecutiveFailures++
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return fallback
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    return httpFailure(response.code)
+                }
             } else {
-                val selectedFile = try {
-                    selectStreamableMediaFile(JsonParser.parseString(response.body).asJsonObject).also {
-                        consecutiveFailures = 0
-                    }
+                // Null until a peer has sent the torrent's file list.
+                val files = try {
+                    parseVideoFiles(JsonParser.parseString(response.body).asJsonObject)
+                        .also { consecutiveFailures = 0 }
                 } catch (_: RuntimeException) {
                     consecutiveFailures++
                     null
                 }
+                val selection = when {
+                    files == null -> null
+                    fileId != null -> files.firstOrNull { it.id == fileId }
+                        ?.let(FileSelection::Play) ?: FileSelection.None
+                    else -> TorrentFileSelector.select(files, title, isSeries)
+                }
+                // Never guess index=0: archives often start with a sample, subtitle or image.
+                if (selection == FileSelection.None) {
+                    return PlaybackResult.Failed(PlaybackFailure.NO_VIDEO_FILE)
+                }
+                if (selection is FileSelection.Choose) {
+                    return PlaybackResult.ChooseFile(selection.files)
+                }
+                val selectedFile = (selection as? FileSelection.Play)?.file
                 if (selectedFile != null) {
                     val encodedName = URLEncoder.encode(selectedFile.name, Charsets.UTF_8.name())
                         .replace("+", "%20")
                     val streamUrl = "$normalizedBaseUrl/stream/$encodedName" +
                         "?link=$infoHash&index=${selectedFile.id}&play"
-                    if (streamUrl.length > MAX_STREAM_URL_LENGTH) return fallback
+                    if (streamUrl.length > MAX_STREAM_URL_LENGTH) return rejected
                     // La fișierele mari playerul extern face buffering repetat pentru că
                     // primește URL-ul când în cache-ul serverului sunt zero octeți.
                     // Warm-up-ul este strict opțional: URL-ul este deja valid aici, deci
-                    // un eșec sau un timeout nu pot degrada rezultatul în fallback. Bugetul
+                    // un eșec sau un timeout nu pot degrada rezultatul în eroare. Bugetul
                     // lui este tăiat și la ce a mai rămas din `RESOLVE_TIMEOUT_MS`, ca
                     // așteptarea să nu împingă rezolvarea dincolo de timeout-ul extern —
                     // acolo `withTimeoutOrNull` ar returna null și am pierde URL-ul valid.
@@ -197,15 +245,21 @@ class TorrserverPlaybackManager(
                             warmServerCache(infoHash, selectedFile.id, encodedName, getBody)
                         }
                     }
-                    return PlaybackResult.Stream(streamUrl, title)
+                    val playerTitle =
+                        if (fileId == null) title else selectedFile.name.substringBeforeLast('.')
+                    return PlaybackResult.Stream(streamUrl, playerTitle, infoHash, selectedFile)
                 }
             }
 
             if (iteration + 1 < MAX_METADATA_POLLS) delay(POLL_INTERVAL_MS)
         }
-        // Never guess index=0: archives often start with a sample, subtitle or image.
-        return fallback
+        return PlaybackResult.Failed(PlaybackFailure.NO_PEERS)
     }
+
+    private fun httpFailure(code: Int) = PlaybackResult.Failed(
+        if (code == 401 || code == 403) PlaybackFailure.AUTH_REQUIRED
+        else PlaybackFailure.SERVER_ERROR
+    )
 
     /**
      * Încălzește cache-ul Torrserver înainte ca playerul extern să ceară primul octet.
@@ -260,7 +314,7 @@ class TorrserverPlaybackManager(
      * efectul asupra cache-ului.
      */
     private fun startPreload(url: String) {
-        preloadClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+        preloadClient.newCall(Request.Builder().url(url).withAuthorization().build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = Unit
 
             override fun onResponse(call: Call, response: Response) {
@@ -269,40 +323,26 @@ class TorrserverPlaybackManager(
         })
     }
 
-    /**
-     * Alege fișierul media de redat. Cel mai mare fișier nu este automat și cel mai bun:
-     * într-o arhivă cu mai multe variante (1080p + 4K REMUX) varianta cea mai mare are
-     * bitrate-ul cel mai mare, exact cazul în care Torrserver nu poate ține pasul cu
-     * redarea. Preferăm cel mai mare fișier care rămâne sub [MAX_STREAMABLE_FILE_BYTES];
-     * dacă toate candidatele îl depășesc, alegem cel mai mic (bitrate minim) în loc să
-     * forțăm varianta cea mai grea.
-     */
-    private fun selectStreamableMediaFile(json: JsonObject): SelectedFile? {
-        val files = json.getAsJsonArray("file_stats") ?: return null
-        var bestUnderCap: SelectedFile? = null
-        var smallest: SelectedFile? = null
-        for (index in 0 until minOf(files.size(), MAX_FILE_STATS)) {
-            val element = files[index]
-            if (!element.isJsonObject) continue
-            val file = element.asJsonObject
-            val id = file.intOrNull("id")?.takeIf { it >= 0 } ?: index
-            val rawPath = file.stringOrNull("path") ?: continue
-            if (rawPath.length !in 1..MAX_FILE_PATH_LENGTH || rawPath.any(Char::isISOControl)) {
-                continue
+    /** The videos of the torrent, or null while the server does not know its files yet. */
+    private fun parseVideoFiles(json: JsonObject): List<TorrentVideoFile>? {
+        val files = json.getAsJsonArray("file_stats")?.takeIf { it.size() > 0 } ?: return null
+        return (0 until minOf(files.size(), MAX_FILE_STATS)).mapNotNull { index ->
+            val file = files[index].takeIf { it.isJsonObject }?.asJsonObject
+                ?: return@mapNotNull null
+            val path = file.stringOrNull("path")
+                ?.takeIf { it.length <= MAX_FILE_PATH_LENGTH && it.none(Char::isISOControl) }
+                ?.trim()
+                ?: return@mapNotNull null
+            TorrentVideoFile(
+                id = file.intOrNull("id")?.takeIf { it >= 0 } ?: index,
+                path = path,
+                size = file.longOrNull("length") ?: 0L,
+            ).takeIf {
+                it.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in mediaExtensions &&
+                    it.size > MIN_VIDEO_FILE_BYTES &&
+                    it.name.isNotBlank() && it.name.length <= MAX_FILE_NAME_LENGTH
             }
-            val path = rawPath.trim()
-            val size = file.longOrNull("length") ?: 0L
-            val extension = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
-            if (extension !in mediaExtensions || size <= MIN_MEDIA_FILE_BYTES) continue
-            val name = path.substringAfterLast('/').substringAfterLast('\\')
-            if (name.isBlank() || name.length > MAX_FILE_NAME_LENGTH) continue
-            val candidate = SelectedFile(id, name, size)
-            if (size <= MAX_STREAMABLE_FILE_BYTES) {
-                if (bestUnderCap == null || size > bestUnderCap.size) bestUnderCap = candidate
-            }
-            if (smallest == null || size < smallest.size) smallest = candidate
         }
-        return bestUnderCap ?: smallest
     }
 
     private fun JsonObject.stringOrNull(name: String): String? = runCatching {
@@ -319,8 +359,12 @@ class TorrserverPlaybackManager(
 
     private fun jsonPost(url: String, body: String): Request = Request.Builder()
         .url(url)
+        .withAuthorization()
         .post(body.toRequestBody(JSON_MEDIA_TYPE))
         .build()
+
+    private fun Request.Builder.withAuthorization(): Request.Builder =
+        authorization?.let { header("Authorization", it) } ?: this
 
     private suspend fun executeBounded(request: Request): HttpPayload =
         suspendCancellableCoroutine { continuation ->
@@ -355,7 +399,6 @@ class TorrserverPlaybackManager(
         }
 
     private data class HttpPayload(val code: Int, val body: String)
-    private data class SelectedFile(val id: Int, val name: String, val size: Long)
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json".toMediaTypeOrNull()
@@ -365,7 +408,9 @@ class TorrserverPlaybackManager(
         const val BTIH_PREFIX = "urn:btih:"
         const val RESOLVE_TIMEOUT_MS = 95_000L
         const val POLL_INTERVAL_MS = 1_000L
-        const val MAX_METADATA_POLLS = 20
+
+        // A pack with 17 seeds took 18 s to send its file list on a real network.
+        const val MAX_METADATA_POLLS = 35
         const val MAX_CONSECUTIVE_FAILURES = 4
         const val PRELOAD_WARMUP_MS = 30_000L
 
@@ -382,20 +427,25 @@ class TorrserverPlaybackManager(
         const val MAX_FILE_STATS = 1_000
         const val MAX_FILE_PATH_LENGTH = 1_024
         const val MAX_FILE_NAME_LENGTH = 255
-        const val MIN_MEDIA_FILE_BYTES = 50L * 1024L * 1024L
+        const val MIN_VIDEO_FILE_BYTES = 10L * 1024L * 1024L
 
-        // Peste această dimensiune bitrate-ul depășește de regulă ceea ce poate susține un
-        // swarm obișnuit, iar redarea devine un șir de re-bufferizări.
-        const val MAX_STREAMABLE_FILE_BYTES = 25L * 1024L * 1024L * 1024L
+        // One client for the whole process. A manager is created per details screen, per
+        // address change and per external magnet, and each `OkHttpClient.Builder().build()`
+        // brings its own connection pool and dispatcher threads that linger until they idle
+        // out; sharing the instance also lets consecutive playbacks reuse the keep-alive
+        // connection to the TorrServer instead of reconnecting every time.
+        private val sharedDefaultClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .callTimeout(10, TimeUnit.SECONDS)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        }
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .callTimeout(10, TimeUnit.SECONDS)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        fun defaultClient(): OkHttpClient = sharedDefaultClient
 
         fun normalizeInfoHash(value: String?): String? = value
             ?.trim()
@@ -415,7 +465,7 @@ class TorrserverPlaybackManager(
  * `resolveStream` încadrează toată rezolvarea în `withTimeoutOrNull(RESOLVE_TIMEOUT_MS)`. Un
  * warm-up dimensionat fix (30 s) se poate suprapune peste o fază de metadate deja lentă — exact
  * cazul fișierelor mari, cu swarm slab — și ar împinge rezolvarea dincolo de timeout-ul extern,
- * unde rezultatul devine `Fallback` deși URL-ul de stream era valid.
+ * unde rezultatul devine eroare deși URL-ul de stream era valid.
  *
  * [marginMs] acoperă întârzierea dintre măsurare și dispatch, plus construcția rezultatului.
  * Rezultatul poate fi negativ când bugetul este deja epuizat; apelantul sare atunci peste
@@ -460,18 +510,57 @@ object PlaybackIntentHelper {
         }
     }
 
-    /** Uses the previously selected player, or remembers the first choice from the system chooser. */
-    fun playStream(context: Context, streamUrl: String, title: String, strings: AppStrings) {
+    /**
+     * Uses the previously selected player, or remembers the first choice from the system chooser.
+     * [launch] starts the player for a result. Returns false when nothing could be started.
+     */
+    fun launchPlayer(
+        activity: Activity,
+        streamUrl: String,
+        title: String,
+        startMs: Long,
+        strings: AppStrings,
+        launch: (Intent) -> Unit,
+    ): Boolean {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(streamUrl.toUri(), "video/*")
             addCategory(Intent.CATEGORY_DEFAULT)
             putExtra("title", title)
             putExtra("name", title)
-            putExtra("from_start", true)
-            putExtra("position", 0L)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        playVideo(context, intent, strings)
+        PlayerProtocol.putStart(intent, playerPackage = null, startMs = startMs)
+        val launchPreferred = {
+            launchPreferredApp(activity, intent, PreferredPlayerStore.TYPE_VIDEO) { preferred ->
+                PlayerProtocol.putStart(preferred, preferred.component?.packageName, startMs)
+                launch(preferred)
+            }
+        }
+        // 1. Încearcă player-ul salvat anterior
+        if (launchPreferred()) return true
+
+        // 2. Auto-detectează un player instalat cunoscut
+        ExternalPackages.findInstalledVideoPlayer(activity, intent)?.let { detected ->
+            PreferredPlayerStore.save(activity, detected, PreferredPlayerStore.TYPE_VIDEO)
+            if (launchPreferred()) return true
+        }
+
+        // 3. Nicio preferință și niciun player cunoscut — arată chooser-ul
+        return try {
+            launch(createAppChooser(activity, intent, strings.playWith, PreferredPlayerStore.TYPE_VIDEO))
+            true
+        } catch (failure: ActivityNotFoundException) {
+            Log.w(TAG, "No external video player is available", failure)
+            Toast.makeText(activity, strings.installPlayer, Toast.LENGTH_LONG).show()
+            false
+        } catch (failure: Exception) {
+            Log.w(TAG, "Unable to launch an external player", failure)
+            Toast.makeText(
+                activity,
+                strings.playerError.format(strings.actionUnavailableTitle),
+                Toast.LENGTH_LONG,
+            ).show()
+            false
+        }
     }
 
     /**
@@ -485,66 +574,39 @@ object PlaybackIntentHelper {
         isMagnet: Boolean,
         strings: AppStrings,
     ) {
+        if (!isMagnet) {
+            PlayerRelayActivity.start(context, url, title)
+            return
+        }
         try {
-            val uri    = url.toUri()
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                if (isMagnet) data = uri
-                else {
-                    setDataAndType(uri, "video/*")
-                    addCategory(Intent.CATEGORY_DEFAULT)
-                    putExtra("from_start", true)
-                }
+            val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                 putExtra("title", title)
                 putExtra("name", title)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
 
-            if (!isMagnet) {
-                playVideo(context, intent, strings)
-                return
-            }
-
             // 1. Check for preferred handler (user-selected previously)
-            if (launchPreferredApp(context, intent, PreferredPlayerStore.TYPE_MAGNET)) return
+            if (launchPreferredApp(context, intent, PreferredPlayerStore.TYPE_MAGNET, context::startActivity)) return
 
             // 2. Show chooser and remember choice. 
             // The chooser will include all installed apps that handle magnets, including TorrServe and TorrServe Matrix.
-            context.startActivity(createAppChooser(context, intent, strings.playWith, PreferredPlayerStore.TYPE_MAGNET))
+            context.startActivity(
+                createAppChooser(context, intent, strings.playWith, PreferredPlayerStore.TYPE_MAGNET)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
         } catch (_: ActivityNotFoundException) {
-            val msg = if (isMagnet) strings.installBitTorrent else strings.installPlayer
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            Toast.makeText(context, strings.installBitTorrent, Toast.LENGTH_LONG).show()
         } catch (_: Exception) {
             Toast.makeText(context, strings.actionUnavailableTitle, Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun playVideo(context: Context, intent: Intent, strings: AppStrings) {
-        // 1. Încearcă player-ul salvat anterior
-        if (launchPreferredApp(context, intent, PreferredPlayerStore.TYPE_VIDEO)) return
-
-        // 2. Auto-detectează un player instalat cunoscut
-        ExternalPackages.findInstalledVideoPlayer(context, intent)?.let { detected ->
-            PreferredPlayerStore.save(context, detected, PreferredPlayerStore.TYPE_VIDEO)
-            if (launchPreferredApp(context, intent, PreferredPlayerStore.TYPE_VIDEO)) return
-        }
-
-        // 3. Nicio preferință și niciun player cunoscut — arată chooser-ul
-        try {
-            context.startActivity(createAppChooser(context, intent, strings.playWith, PreferredPlayerStore.TYPE_VIDEO))
-        } catch (failure: ActivityNotFoundException) {
-            Log.w(TAG, "No external video player is available", failure)
-            Toast.makeText(context, strings.installPlayer, Toast.LENGTH_LONG).show()
-        } catch (failure: Exception) {
-            Log.w(TAG, "Unable to launch an external player", failure)
-            Toast.makeText(
-                context,
-                strings.playerError.format(strings.actionUnavailableTitle),
-                Toast.LENGTH_LONG,
-            ).show()
-        }
-    }
-
-    private fun launchPreferredApp(context: Context, intent: Intent, type: String): Boolean {
+    private fun launchPreferredApp(
+        context: Context,
+        intent: Intent,
+        type: String,
+        launch: (Intent) -> Unit,
+    ): Boolean {
         val preferredComponent = PreferredPlayerStore.get(context, type) ?: return false
         if (preferredComponent.packageName == context.packageName) {
             PreferredPlayerStore.clear(context, type)
@@ -559,7 +621,7 @@ object PlaybackIntentHelper {
         }
         
         return try {
-            context.startActivity(preferredIntent)
+            launch(preferredIntent)
             Log.d(TAG, "Launched preferred app ($type): ${preferredComponent.flattenToShortString()}")
             true
         } catch (failure: Exception) {
@@ -587,7 +649,6 @@ object PlaybackIntentHelper {
             putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(
                 ComponentName(context, io.github.flavyu22.movietorrentsearchtv.MainActivity::class.java),
             ))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 }

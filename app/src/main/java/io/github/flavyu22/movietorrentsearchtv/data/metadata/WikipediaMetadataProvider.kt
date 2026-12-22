@@ -6,12 +6,19 @@ import io.github.flavyu22.movietorrentsearchtv.util.TmdbLocale
 import io.github.flavyu22.movietorrentsearchtv.util.readUpTo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Wikipedia/Wikidata — the second multilingual movie-metadata provider, next to TMDB.
@@ -57,31 +64,60 @@ class WikipediaMetadataProvider(private val client: OkHttpClient) {
         if (query.isBlank()) return null
         val language = TmdbLocale.wikipediaLanguageCode(languageCode)
 
-        return withContext(Dispatchers.IO) {
-            withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                try {
-                    client.newCall(entityRequest(query)).execute().use { response ->
-                        if (!response.isSuccessful) return@withTimeoutOrNull null
-                        // Bounded payload read: reject anything larger than the hard cap
-                        // instead of buffering an unbounded body into memory.
-                        val payload = response.body.source().use { source ->
-                            source.readUpTo(MAX_PAYLOAD_BYTES + 1)
-                        }
-                        if (payload.size > MAX_PAYLOAD_BYTES) {
-                            Log.d(TAG, "Wikidata payload exceeded ${MAX_PAYLOAD_BYTES}B for \"$query\"")
-                            return@withTimeoutOrNull null
-                        }
-                        parseEntityResponse(payload.decodeToString(), language)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    Log.d(TAG, "Wikidata lookup failed for \"$query\": ${failure.message}")
-                    null
+        // The request is enqueued and bridged to the coroutine, so the timeout (and a
+        // superseded search) really cancels the HTTP call. The previous blocking
+        // `execute()` could not be interrupted by `withTimeoutOrNull`: on a stalled
+        // connection the "6 s" lookup actually ran until the client's 45 s call timeout
+        // and held the whole torrent search back for that long.
+        return withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+            try {
+                val payload = awaitBoundedPayload(entityRequest(query))
+                if (payload == null) {
+                    Log.d(TAG, "Wikidata answered no usable payload for \"$query\"")
+                    return@withTimeoutOrNull null
                 }
+                withContext(Dispatchers.Default) { parseEntityResponse(payload, language) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.d(TAG, "Wikidata lookup failed for \"$query\": ${failure.message}")
+                null
             }
         }
     }
+
+    /**
+     * Runs [request] asynchronously and returns its body, or `null` for a non-success
+     * status or a body above [MAX_PAYLOAD_BYTES]. Cancelling the coroutine cancels the
+     * call. The read is bounded: anything larger than the hard cap is rejected instead of
+     * being buffered into memory.
+     */
+    private suspend fun awaitBoundedPayload(request: Request): String? =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isCancelled) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            if (!it.isSuccessful) return@use null
+                            val payload = it.body.source().readUpTo(MAX_PAYLOAD_BYTES + 1)
+                            if (payload.size > MAX_PAYLOAD_BYTES) null else payload.decodeToString()
+                        }
+                    }
+                    if (!continuation.isCancelled) {
+                        result.fold(
+                            onSuccess = { continuation.resume(it) },
+                            onFailure = { continuation.resumeWithException(it) },
+                        )
+                    }
+                }
+            })
+        }
 
     internal fun entityRequest(title: String): Request = Request.Builder()
         .url(entityLookupUrl(REFERENCE_SITE, title, SUPPORTED_LANGUAGES))

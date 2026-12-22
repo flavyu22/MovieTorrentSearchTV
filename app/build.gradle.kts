@@ -5,6 +5,7 @@ import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.ksp)
 }
 
 private fun String.asBuildConfigString(): String =
@@ -257,6 +258,11 @@ tasks.register("generateUpdateManifest") {
     }
 }
 
+ksp {
+    // Every database version is exported, so a later migration can be checked against it.
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
@@ -293,6 +299,9 @@ dependencies {
     implementation(libs.coil)
     implementation(libs.shimmer.compose)
     implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.room.runtime)
+    implementation(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
     implementation(libs.okhttp)
     implementation(libs.okio)
 

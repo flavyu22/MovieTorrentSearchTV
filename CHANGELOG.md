@@ -1,5 +1,130 @@
 # Changelog
 
+## Unreleased — 2026-12-22
+
+### Fixed
+
+- **TPB title search skipped HD and UHD categories.** It now queries 201/207/211 for movies and
+  205/208/212 for series ("Oppenheimer": 5 rows before, 91 now). The TPB series fallback
+  catalogue accepts the same three categories.
+- **EZTV read only the newest 100 releases.** All pages are read, up to 20 ("Grey's Anatomy":
+  1,549 rows in about 2 s instead of 100). A failed page does not discard the others.
+- **"DDP5.1 x264" was read as S01E264**, so season packs were filed under a fake episode.
+- **"1080p UHD BluRay" was labelled 2160p**, the film "Cam" and `.ts` files were labelled CAM, and
+  "DV" was not recognised as HDR.
+- **Titles with apostrophes, hyphens or initials were rejected** when the release spelled them
+  differently (Schindlers List, Spiderman, SWAT).
+- **Non-English app languages now also search and match the English title.** One TMDB request
+  returns it together with the IMDb id.
+- **Obscure titles were listed above the film searched for** when the app was not in English
+  ("spirited away": a 7-vote documentary first). Votes, popularity and title match now decide,
+  and the first English results are added when missing ("parasite": the film was on page 3).
+- **The same film had two cards**, one from YTS ("Heat") and one from TMDB ("Obsesia"). Original and
+  English titles are now compared too. Different films with the same title and year stay separate.
+- **"S01 S20" packs were listed under season 1.** Multi-season packs whose dash was stripped by
+  the index now go to the complete-series group.
+- **A torrent named after one episode could play another one.** When it holds several files, the
+  episode in the title is now chosen before the largest file.
+
+- **Playback failures were hidden**: the magnet was silently sent to another app. A dialog now says
+  whether TorrServer is off, wants a login, rejected the torrent, found no peers or found no video,
+  with Retry and "Open in another app".
+- **Slow packs failed after 20 s.** The file list is now awaited for 35 s (one pack with 17 seeds
+  needed 18 s).
+- **The TorrServer address field trapped the remote** in the on-screen keyboard. It now shares the
+  login screen's field, and the settings dialog shrinks above the keyboard.
+- **The play icon of a torrent row ignored touch**; only the text started playback.
+
+- **A film and a series with the same TMDB number were one title** in My List and the history.
+  Series now have their own ids; saved lists are converted.
+- **One press erased My List or the history.** Both now ask first.
+
+### Performance
+
+- **YTS is asked through one host instead of six.** The next mirror starts only when one fails or
+  takes over 2 s, and the one that answered is used first by both the catalogue and the search.
+- **Partial torrent results are cached.** When a source fails, or the user leaves early, only the
+  missing sources are asked again.
+- **A slow catalogue source no longer hides the other one.** After 1.2 s (5 s for TMDB in a search)
+  the ready films are shown, and late ones are added without moving the cards on screen.
+- **One TorrServer scan at a time**, with its own connection limit, so it cannot hold up posters
+  and searches.
+- Season tags are parsed without a regex, since long series now list over 1,700 rows.
+
+### Added
+
+- **Continue watching.** Players that report where they stopped, in the MX Player or VLC form, get a
+  "Continue from 12:34 / Start over" choice, also from another torrent of the same title. It works
+  after the app has closed itself: a small activity waits for the player's result. OxigenPlayer
+  reports nothing, but remembers the place itself for the same torrent.
+- **The episode list shows what was watched** and opens on the episode to watch next.
+- **Backup** (menu): My List, history, progress and recent searches are saved to a file and
+  restored from it. Passwords and server addresses are never included. Without a system file
+  picker, as on many TVs, the file goes to the app's own folder.
+- My List, history and progress now live in a Room database (`library.db`). The old lists are
+  copied on first start and removed from the preferences on the next one.
+- **"Recommended" sort, now the default**: seeders, resolution, app language and size combined.
+- **Episode list for packs.** A season or series pack asks which episode to play, instead of
+  starting the largest file.
+- **Password-protected TorrServer.** The login is stored per server address, private to the app and
+  outside backups, and is never put in the link given to the external player.
+
+## Unreleased — 2026-11-26
+
+### Added
+
+- **New torrent provider: TheRARBG** (`therarbg.to`). It is keyless and uses the JSON listing
+  endpoint, for movies, series and IMDb-id search.
+  - For "Iron Man 2008", 34 of its 50 hashes were not in TPB. On the emulator the Iron Man
+    page went from 27 to 178 torrents.
+  - Rows outside Movies/TV/Anime are dropped.
+  - Hashes are validated and magnets are built locally.
+  - `:` in queries is neutralised because the path syntax treats it as a filter separator.
+  - The "open page" link includes a title slug: the site returns 404 for `/post-detail/{key}/` alone.
+  - Covered by `TheRarbgScraperTest`. Verified on the Huawei tablet: Iron Man lists 178 torrents, the TheRARBG page opens, and a TheRARBG release plays through TorrServer in OxigenPlayer.
+
+### Performance
+
+- **No more double SharedPreferences writes.** Ten `edit { …; commit() }` blocks also ran the
+  KTX extension's trailing `apply()`. They now use `edit(commit = true) { … }`: still one
+  synchronous commit, without the extra commit and `QueuedWork` entry.
+- **Superseded history/favourites/selection writes skip Gson serialization** (the generation
+  is checked before `toJson`, not only under the write mutex).
+- **`QualityBadge` no longer compiles a Regex on every focus move.** Colour and label are
+  remembered per quality, and the unused `isFocused` parameter is gone so the badge is skipped
+  on focus-only recompositions.
+- **One shared `Gson` instance** (`api/AppGson.kt`) for Retrofit and catalogue persistence.
+- `SecurityUtils.hexToBytes` validates hex without compiling a Regex per call.
+
+### Fixed
+
+- **Empty History said "No sources found."** It now shows its own message ("Your watch
+  history is empty.", new `historyEmpty` string in all nine languages). My List already had
+  `myListEmpty`; the catalogue keeps `noSources`.
+
+## Unreleased — 2026-11-18
+
+### Fixed
+
+- **Posters missing for YTS titles.** The YTS mirrors yts.gg / yts.lt / yts.bz / yts.ag now
+  only 301-redirect to `yts.pw`, and the API returns every cover on `yts.pw` (which redirects
+  to `img.yts.pw`). That host was not in the catalogue image allow-list, so the sanitizer
+  dropped all three poster fields. `yts.pw` is now an allowed YTS host suffix, the API base
+  URL moved to `movies-api.accel.li` (announced by the API itself), and the mirror list is
+  re-ordered with the two live JSON endpoints first (`config/RemoteHosts.kt`).
+- **Magnet display names with `+` instead of spaces.** BitSearch, Nyaa, PirateBay and YTS
+  built the `dn` parameter with form encoding, so clients that do not map `+` to a space
+  showed "Movie+Name+2024". All providers now share `encodeMagnetName` (spaces as `%20`).
+  New tests: `ScraperUtilsTest.magnetNameUsesPercentTwentyAndRoundTrips`,
+  `PosterUrlPolicyTest.acceptsCurrentYtsCoverHosts`, plus a `dn` check in `YtsScraperTest`.
+
+### Changed
+
+- **Dependency update:** Gradle 9.7.1 → 9.9.1 (wrapper checksum updated), AGP 9.4.0 → 9.5.1,
+  Kotlin 2.4.20 → 2.4.21, core-ktx 1.19.1, navigation 2.10.2, datastore 1.3.0,
+  OkHttp/mockwebserver3 5.5.1, Okio 3.18.2, Coil 3.6.3, benchmark-macro 1.5.0,
+  uiautomator 2.4.1. All other libraries were already on the latest stable release.
+
 ## Unreleased — 2026-10-31
 
 ### Added
@@ -82,6 +207,50 @@
   `app_icon.png` is now regenerated at its original 176×176 from
   `app/src/main/ic_launcher-playstore.png` (the canonical 512×512 artwork of the same
   logo); `tv_banner.png` is unchanged.
+
+- **Full verification / repair pass (2026-11-15).**
+  - *TorrServer settings no longer disable auto-discovery.* Opening the settings dialog
+    wrote `config.primaryAddress` back through `MovieViewModel.saveTorrserverAddress` every
+    time. With no server configured that stored an explicit "disabled" selection revision
+    (auto-discovery never ran again), and it could wipe an address discovery had just
+    found. `TorrserverViewModel` already persists the selection and `MovieViewModel`
+    observes the same preference, so the write is gone; `TorrserverViewModel` now also
+    listens to the preference and shows an auto-discovered server (`HomeScreen.kt`,
+    `TorrserverViewModel.kt`).
+  - *No "update failed" dialog for a silent background check.* The update check runs at
+    start-up and on every return to the foreground; an unreachable or malformed manifest
+    set `UpdateState.Error`, which opens a dialog — an offline TV got it after every
+    playback. Failed checks now fall back to `Idle` and retry; `Error` is reserved for a
+    download/install the user started. A declined release is remembered for the process
+    lifetime so the same prompt does not return after each playback (`AppViewModel.kt`).
+  - *History / My List can no longer be overwritten during start-up.* An entry added while
+    the stored collections were still being parsed replaced the whole saved list; early
+    entries are now merged with the restored ones (`MovieViewModel.kt`).
+  - *Emptying the TMDB key restores the built-in key* instead of persisting an empty
+    string that shadowed `BuildConfig.TMDB_API_KEY`; the dialog's helper text is translated
+    into all 9 languages (it was hard-coded Romanian) (`AppViewModel.kt`, `AppStrings.kt`).
+  - *Torrent search starts immediately for non-English languages.* The Wikipedia/Wikidata
+    localized-title lookup ran before any provider was queried and used a blocking
+    `execute()` that `withTimeoutOrNull` could not interrupt (a stalled connection held the
+    search for the client's 45 s call timeout). It is now a cancellable call running next
+    to the primary queries; the TMDB IMDb-id lookup is bounded to 6 s
+    (`AggregatedTorrentViewModel.kt`, `WikipediaMetadataProvider.kt`).
+  - *Smaller fixes:* plain `HDR` labels earn the HDR sort bonus (`UnifiedTorrent.kt`); an
+    unknown size is shown as `N/A` instead of `0` (`ScraperUtils.kt`); the YTS mirror race
+    collects failures in a thread-safe list (`MovieViewModel.kt`); one shared OkHttp client
+    for TorrServer playback instead of one per manager (`TorrserverPlaybackManager.kt`);
+    the scraper set is no longer rebuilt for every details screen (`TorrentRepository.kt`);
+    the immersive-mode listener keeps a single pending hide request (`MainActivity.kt`).
+  - *Details poster falls back to the next artwork tier.* The pane requested only the
+    large tier; the YTS image host regularly answers HTTP 522 for `large-cover.jpg` while
+    `medium-cover.jpg` loads, which left the poster area empty (seen on a real TV). The
+    base image now uses the tiers the grid already cached (instant) and steps to the next
+    one on error; the large tier is only a sharper overlay that may fail harmlessly
+    (`MovieDetailsScreen.kt`).
+  - *Instrumented tests compile again.* `TorrserverUIAutomationHelper.kt` called methods
+    that do not exist (`injectKeyEvent`, `addStatusListener`, `KeyEvent.keyCodeForChar`, …),
+    which failed the whole androidTest source set; it is rewritten on the real
+    `Instrumentation` / `UiAutomation` APIs.
 
 ### Notes
 

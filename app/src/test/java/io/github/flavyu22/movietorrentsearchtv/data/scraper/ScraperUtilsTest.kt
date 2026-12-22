@@ -5,6 +5,16 @@ import org.junit.Test
 
 class ScraperUtilsTest {
     @Test
+    fun unknownSizeIsReportedAsNotAvailableInsteadOfZero() {
+        // Solid / TorrentsCSV send 0 bytes for an unknown size.
+        assertEquals("N/A", normalizeSize("0"))
+        assertEquals("N/A", normalizeSize(""))
+        assertEquals("N/A", normalizeSize("  "))
+        assertEquals("1.50 GB", normalizeSize("1610612736"))
+        assertEquals("unknown", normalizeSize("unknown"))
+    }
+
+    @Test
     fun parsesEpisodesAndSeasonPacksInBothWordOrders() {
         assertEquals("S02E07", extractSeasonEpisode("Show Season 2 Episode 7"))
         assertEquals("S03E04", extractSeasonEpisode("Show 3x04"))
@@ -73,5 +83,19 @@ class ScraperUtilsTest {
         assertEquals("480p", extractQuality("SD 480p"))
         // The ambiguous bare form stays 720p, as before.
         assertEquals("720p", extractQuality("Movie.HD.x264"))
+    }
+
+    @Test
+    fun magnetNameUsesPercentTwentyAndRoundTrips() {
+        val title = "Dune: Part Two (2024) 1080p & Extras + Бонус"
+        val encoded = encodeMagnetName(title)
+        assertEquals(false, encoded.contains('+'))
+        assertEquals(false, encoded.contains(' '))
+        assertEquals(true, encoded.startsWith("Dune%3A%20Part%20Two"))
+
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val magnet = "magnet:?xt=urn:btih:$hash&dn=$encoded"
+        assertEquals(hash, extractHashFromMagnet(magnet))
+        assertEquals(title, magnetDisplayName(magnet))
     }
 }

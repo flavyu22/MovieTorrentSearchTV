@@ -3,6 +3,7 @@ package io.github.flavyu22.movietorrentsearchtv.repository
 import android.content.Context
 import io.github.flavyu22.movietorrentsearchtv.BuildConfig
 import io.github.flavyu22.movietorrentsearchtv.di.NetworkManager
+import io.github.flavyu22.movietorrentsearchtv.util.SharedScan
 import io.github.flavyu22.movietorrentsearchtv.util.readUpTo
 import io.github.flavyu22.movietorrentsearchtv.model.DiscoveredServer
 import io.github.flavyu22.movietorrentsearchtv.model.TorrserverStatus
@@ -23,15 +24,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import kotlin.coroutines.resume
@@ -171,10 +174,11 @@ object TorrserverEndpoint {
 class TorrserverRepository(private val context: Context) {
     private val _discoveredServers = MutableStateFlow<List<DiscoveredServer>>(emptyList())
     val discoveredServers = _discoveredServers.asStateFlow()
-    private val scanMutex = Mutex()
     private val activeProbeCalls = ConcurrentHashMap.newKeySet<Call>()
 
     private val probeClient: OkHttpClient = NetworkManager.getOkHttpClient(context).newBuilder()
+        .dispatcher(probeDispatcher)
+        .connectionPool(probeConnectionPool)
         .connectTimeout(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .writeTimeout(SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -191,26 +195,42 @@ class TorrserverRepository(private val context: Context) {
         private const val MAX_PRIVATE_SUBNETS = 4
         private const val MAX_SCAN_HOSTS = 1_024
         private const val MAX_VERSION_BYTES = 64L
+        private const val RECENT_SCAN_MS = 60_000L
+
+        // Probing a subnet used to fill the app-wide limit of 32 requests, so posters and
+        // searches queued behind addresses that never answer.
+        private val probeDispatcher = Dispatcher().apply { maxRequests = MAX_CONCURRENT_SCANS }
+        private val probeConnectionPool = ConnectionPool(2, 30, TimeUnit.SECONDS)
+
+        /** Start-up discovery and the settings dialog own separate repositories. */
+        private val sharedScan = SharedScan<List<DiscoveredServer>> {
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        }
         private val VERSION_RESPONSE =
             Regex("(?i)^(?:matrix\\.)?\\d+(?:\\.\\d+){0,2}$")
     }
 
-    suspend fun scanNetwork(): List<DiscoveredServer> = scanMutex.withLock {
+    /**
+     * Joins a scan that is already running. With [reuseRecent] a server list found in the last
+     * minute is also accepted; an empty one is not, since the server may just have started.
+     */
+    suspend fun scanNetwork(reuseRecent: Boolean = false): List<DiscoveredServer> =
+        sharedScan.run(
+            maxAgeMs = if (reuseRecent) RECENT_SCAN_MS else 0L,
+            canReuse = { it.isNotEmpty() },
+            scan = ::probeLocalNetwork,
+        ).also { _discoveredServers.value = it }
+
+    private suspend fun probeLocalNetwork(): List<DiscoveredServer> =
         withContext(Dispatchers.IO) {
-            if (!BuildConfig.ALLOW_LAN_CLEARTEXT) {
-                _discoveredServers.value = emptyList()
-                return@withContext emptyList()
-            }
+            if (!BuildConfig.ALLOW_LAN_CLEARTEXT) return@withContext emptyList()
             val candidates = buildScanCandidates(getLocalPrivateIpv4Addresses()).toMutableList()
             // Always include loopback for on-device TorrServer
             TorrserverEndpoint.normalize("http://127.0.0.1:$DEFAULT_PORT", true)?.let {
                 candidates.add(0, ScanCandidate("127.0.0.1", it))
             }
 
-            if (candidates.isEmpty()) {
-                _discoveredServers.value = emptyList()
-                return@withContext emptyList()
-            }
+            if (candidates.isEmpty()) return@withContext emptyList()
             val semaphore = Semaphore(MAX_CONCURRENT_SCANS)
             val discovered = ConcurrentLinkedQueue<DiscoveredServer>()
 
@@ -234,15 +254,16 @@ class TorrserverRepository(private val context: Context) {
                 }.awaitAll()
             }
 
-            val results = discovered
+            discovered
                 .distinctBy { it.address }
                 .sortedBy(DiscoveredServer::latencyMs)
-            _discoveredServers.value = results
-            results
         }
-    }
 
-    suspend fun checkServerStatus(address: String): TorrserverStatus? =
+    /** [authorization] is the header to try on a password-protected server. */
+    suspend fun checkServerStatus(
+        address: String,
+        authorization: String? = null,
+    ): TorrserverStatus? =
         withContext(Dispatchers.IO) {
             val normalized = TorrserverEndpoint.normalize(address)
                 ?: return@withContext null
@@ -251,8 +272,23 @@ class TorrserverRepository(private val context: Context) {
                 version = result.version,
                 isRunning = true,
                 torrentsCount = 0,
+                authRequired = rejectsLogin(normalized, authorization),
             )
         }
+
+    /** `/echo` answers without a login, so a call that needs one is made as well. */
+    private fun rejectsLogin(normalizedAddress: String, authorization: String?): Boolean {
+        val request = Request.Builder()
+            .url("$normalizedAddress/settings")
+            .post("""{"action":"get"}""".toRequestBody("application/json".toMediaType()))
+            .apply { authorization?.let { header("Authorization", it) } }
+            .build()
+        return try {
+            probeClient.newCall(request).execute().use { it.code == 401 || it.code == 403 }
+        } catch (_: IOException) {
+            false
+        }
+    }
 
     fun validateAddress(address: String): Boolean = TorrserverEndpoint.normalize(address) != null
 

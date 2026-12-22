@@ -15,8 +15,8 @@ import java.util.Locale
  */
 object SeriesCatalogBuilder {
 
-    /** The Pirate Bay category code for TV shows. */
-    internal const val TV_CATEGORY = "205"
+    /** The Pirate Bay category codes for TV shows: plain, HD and UHD. */
+    private val TV_CATEGORIES = setOf("205", "208", "212")
 
     // Titles are derived from release names: everything from the first season/episode
     // marker, resolution, quality tag or date onwards belongs to the release, not
@@ -36,18 +36,18 @@ object SeriesCatalogBuilder {
 
     private const val MIN_TITLE_CHARS = 3
     private const val MAX_RAW_TITLE_CHARS = 60
-    /** Negative namespace distinct from TMDB ids (-tmdbId) and positive YTS ids. */
+    /** Negative namespace below the TMDB ones, see [MovieIds]. */
     private const val FALLBACK_ID_BASE = 2_000_000_000L
 
     fun buildCatalogue(
         rows: List<PirateBayTorrent>,
         query: String,
-        pageSize: Int = 49,
+        pageSize: Int = 48,
     ): List<Movie> {
         val shows = LinkedHashMap<String, Show>()
         for (row in rows) {
             val name = row.name?.trim().takeUnless { it.isNullOrEmpty() } ?: continue
-            if (row.category != TV_CATEGORY) continue
+            if (row.category !in TV_CATEGORIES) continue
             val title = deriveShowTitle(name) ?: continue
             if (query.isNotBlank() && !title.contains(query.trim(), ignoreCase = true)) continue
 

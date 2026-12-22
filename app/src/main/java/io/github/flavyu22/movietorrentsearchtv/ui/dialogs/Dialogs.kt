@@ -100,7 +100,7 @@ fun AboutDialog(s: AppStrings, onDismiss: () -> Unit) {
 
 // ─── Dialog generic reutilizabil ───────────────────────────────────────────────
 @Composable
-private fun AppAlertDialog(
+fun AppAlertDialog(
     title: String,
     message: String,
     confirmText: String,

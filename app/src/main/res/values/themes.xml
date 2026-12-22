@@ -11,4 +11,6 @@
         <item name="windowSplashScreenAnimatedIcon">@drawable/app_icon</item>
         <item name="postSplashScreenTheme">@style/Theme.MovieTorrentSearchTV</item>
     </style>
+
+    <style name="Theme.PlayerRelay" parent="android:Theme.Translucent.NoTitleBar" />
 </resources>

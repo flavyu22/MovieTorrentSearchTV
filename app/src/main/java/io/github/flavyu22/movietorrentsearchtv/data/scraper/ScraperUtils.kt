@@ -45,13 +45,10 @@ fun normalizeQualityLabel(quality: String?): String {
     val cacheable = value.length <= MAX_CACHEABLE_QUALITY_LABEL_LENGTH
     if (cacheable) QUALITY_LABEL_CACHE[value]?.let { return it }
     val label = when {
-        CAM_PATTERN.containsMatchIn(value) -> "CAM"
-        EIGHT_K_PATTERN.containsMatchIn(value) -> "4320p"
-        FOUR_K_PATTERN.containsMatchIn(value) -> "2160p"
-        FULL_HD_PATTERN.containsMatchIn(value) -> "1080p"
-        HD_PATTERN.containsMatchIn(value) -> "720p"
-        SD_PATTERN.containsMatchIn(value) -> "480p"
-        else -> "Unknown"
+        isCamRelease(value) -> "CAM"
+        // An explicit resolution outranks the marketing tokens: "1080p UHD BluRay" is a 1080p
+        // encode of a UHD disc, not a 2160p file.
+        else -> explicitResolution(value) ?: genericQuality(value)
     }
     if (cacheable) {
         if (QUALITY_LABEL_CACHE.size >= MAX_QUALITY_LABEL_CACHE_ENTRIES) QUALITY_LABEL_CACHE.clear()
@@ -59,6 +56,34 @@ fun normalizeQualityLabel(quality: String?): String {
     }
     return label
 }
+
+private fun explicitResolution(value: String): String? =
+    when (EXPLICIT_RESOLUTION.findAll(value).maxOfOrNull { it.groupValues[1].toInt() }) {
+        4320 -> "4320p"
+        2160 -> "2160p"
+        1080 -> "1080p"
+        720 -> "720p"
+        576, 480 -> "480p"
+        else -> null
+    }
+
+private fun genericQuality(value: String): String = when {
+    EIGHT_K_PATTERN.containsMatchIn(value) -> "4320p"
+    FOUR_K_PATTERN.containsMatchIn(value) -> "2160p"
+    FULL_HD_PATTERN.containsMatchIn(value) -> "1080p"
+    HD_PATTERN.containsMatchIn(value) -> "720p"
+    SD_PATTERN.containsMatchIn(value) -> "480p"
+    else -> "Unknown"
+}
+
+/**
+ * "CAM", "TS" and "TC" are also ordinary words and file extensions (the film "Cam", "x.ts"),
+ * so on their own they count only after the first token and without a proper source tag.
+ */
+private fun isCamRelease(value: String): Boolean =
+    STRONG_CAM_PATTERN.containsMatchIn(value) ||
+        value.trim().uppercase(Locale.ROOT) in WEAK_CAM_LABELS ||
+        (WEAK_CAM_PATTERN.containsMatchIn(value) && !PROPER_SOURCE_PATTERN.containsMatchIn(value))
 
 fun extractQuality(title: String): String {
     val label = normalizeQualityLabel(title)
@@ -325,7 +350,7 @@ fun parseMagnetSearchHtml(html: String, sourceName: String): List<UnifiedTorrent
         results += UnifiedTorrent(
             infoHash = infoHash,
             title = title,
-            magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$infoHash&dn=${encodeTitle(title)}"),
+            magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$infoHash&dn=${encodeMagnetName(title)}"),
             size = "N/A",
             seeds = 0,
             peers = 0,
@@ -342,7 +367,12 @@ fun parseMagnetSearchHtml(html: String, sourceName: String): List<UnifiedTorrent
 
 fun normalizeSize(sizeStr: String): String {
     val bytes = UnifiedTorrent.parseSizeToBytes(sizeStr)
-    if (bytes <= 0L) return sizeStr.trim().ifEmpty { "N/A" }
+    if (bytes <= 0L) {
+        // Solid and TorrentsCSV report an unknown size as 0 bytes; that used to reach the
+        // row as a bare "0" next to the quality badge. An unknown size is "N/A" everywhere.
+        val raw = sizeStr.trim()
+        return if (raw.isEmpty() || raw.toDoubleOrNull() == 0.0) "N/A" else raw
+    }
     // String.format is one of the most expensive calls available on Android (it parses the
     // format string, allocates a Formatter and boxes the arguments). It used to run once
     // per torrent row; plain StringBuilder concatenation is equivalent for these fixed
@@ -482,7 +512,18 @@ private val WHITESPACE_COLLAPSE = Regex("\\s+")
 // "Unknown" even though the resolution was right there. The trailing class instead ends the
 // token on any non-alphanumeric separator, while still rejecting a longer number such as
 // "10800p". A leading `\b` is kept so "x264" never matches the "264" of a resolution.
-private val CAM_PATTERN = Regex("""\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|TELESYNC|TS|TC)\b""", RegexOption.IGNORE_CASE)
+private val STRONG_CAM_PATTERN = Regex(
+    """\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|TELESYNC|TELECINE|HD[ ._-]?TS|HD[ ._-]?TC)\b""",
+    RegexOption.IGNORE_CASE,
+)
+private val WEAK_CAM_PATTERN = Regex("""(?<=[ ._\-\[(])(?:CAM|TS|TC)\b""", RegexOption.IGNORE_CASE)
+private val WEAK_CAM_LABELS = setOf("CAM", "TS", "TC")
+private val PROPER_SOURCE_PATTERN = Regex(
+    """\b(?:WEB(?:[ ._-]?(?:DL|RIP))?|BLU[ ._-]?RAY|BD[ ._-]?RIP|BR[ ._-]?RIP|DVD[ ._-]?RIP|HDTV|REMUX)\b""",
+    RegexOption.IGNORE_CASE,
+)
+private val EXPLICIT_RESOLUTION =
+    Regex("""(?<![0-9A-Za-z])(4320|2160|1080|720|576|480)[pi](?![0-9])""", RegexOption.IGNORE_CASE)
 private val EIGHT_K_PATTERN = Regex("""\b(?:4320P?|8K)(?![0-9])""", RegexOption.IGNORE_CASE)
 private val FOUR_K_PATTERN = Regex("""\b(?:2160P?|4K|UHD)(?![0-9])""", RegexOption.IGNORE_CASE)
 private val FULL_HD_PATTERN = Regex("""\b(?:1080P?|FHD)(?![0-9])""", RegexOption.IGNORE_CASE)
@@ -490,7 +531,7 @@ private val HD_PATTERN = Regex("""\b(?:720P?|HD)(?![0-9A-Za-z])""", RegexOption.
 private val SD_PATTERN = Regex("""\b(?:480P?|576P?|SD|DVD)(?![0-9A-Za-z])""", RegexOption.IGNORE_CASE)
 private val HEVC_PATTERN = Regex("""\b(?:X265|H[ ._-]?265|HEVC)\b""", RegexOption.IGNORE_CASE)
 private val AV1_PATTERN = Regex("""\bAV1\b""", RegexOption.IGNORE_CASE)
-private val HDR_PATTERN = Regex("""\b(?:HDR10\+?|HDR|DOLBY[ ._-]?VISION)\b""", RegexOption.IGNORE_CASE)
+private val HDR_PATTERN = Regex("""\b(?:HDR10(?:\+|PLUS)?|HDR|DOLBY[ ._-]?VISION|DOVI|DV)\b""", RegexOption.IGNORE_CASE)
 
 private val MULTI_LANGUAGE_PATTERN = Regex(
     """\b(?:MULTI(?:[ ._-]?(?:AUDIO|SUBS?))?|DUAL(?:[ ._-]?AUDIO)?|DUALLAT|DUALCAST|MVO|DVO)\b""",
@@ -529,7 +570,8 @@ private val LANGUAGE_PATTERNS = linkedMapOf(
 
 private val EPISODE_PATTERNS = listOf(
     Regex("""(?i)\bS\s*(\d{1,2})[ ._-]*E\s*(\d{1,3})\b"""),
-    Regex("""(?i)\b(\d{1,2})\s*[xX]\s*(\d{1,3})\b"""),
+    // The codec exclusion keeps "DDP5.1 x264" from reading as season 1, episode 264.
+    Regex("""(?i)\b(\d{1,2})\s*[xX]\s*(?!26[3-6]\b)(\d{1,3})\b"""),
     Regex("""(?i)\bSeason\s*(\d{1,2})[ ._-]*Episode\s*(\d{1,3})\b""")
 )
 private val SEASON_PACK_PATTERNS = listOf(
@@ -565,5 +607,10 @@ private fun decodeQueryComponent(value: String): String? = runCatching {
 }.getOrNull()
 
 
-private fun encodeTitle(title: String): String =
+/**
+ * Percent-encodes a release name for a magnet `dn` parameter. Spaces become `%20`, not
+ * `+`: the form-encoding `+` is not decoded by every torrent client, which then shows
+ * "Movie+Name+2024" as the torrent name.
+ */
+internal fun encodeMagnetName(title: String): String =
     URLEncoder.encode(title.take(MAX_TORRENT_TITLE_CHARS), Charsets.UTF_8.name()).replace("+", "%20")

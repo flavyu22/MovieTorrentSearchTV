@@ -121,9 +121,6 @@ class SolidTorrentsScraper(private val client: OkHttpClient) : TorrentScraper {
         return results
     }
 
-    private fun encodeMagnetName(title: String): String =
-        URLEncoder.encode(title, Charsets.UTF_8.name()).replace("+", "%20")
-
     private companion object {
         val INFO_HASH = Regex("[a-f0-9]{40}")
 

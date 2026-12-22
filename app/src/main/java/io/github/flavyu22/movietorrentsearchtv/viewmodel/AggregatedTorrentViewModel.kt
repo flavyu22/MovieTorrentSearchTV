@@ -14,24 +14,25 @@ import io.github.flavyu22.movietorrentsearchtv.model.Movie
 import io.github.flavyu22.movietorrentsearchtv.model.UnifiedTorrent
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrentRepository
 import io.github.flavyu22.movietorrentsearchtv.BuildConfig
+import io.github.flavyu22.movietorrentsearchtv.util.TmdbTitleEnricher
 import io.github.flavyu22.movietorrentsearchtv.util.TorrentMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -46,7 +47,7 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         val totalResultsCount: Int = 0,
         val availableQualities: List<String> = listOf("All"),
         val currentQuality: String = "All",
-        val currentSort: SortOption = SortOption.DATE_DESC,
+        val currentSort: SortOption = SortOption.RECOMMENDED,
         val searchStats: SearchStats? = null
     )
 
@@ -57,7 +58,8 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
     )
 
     enum class SortOption {
-        QUALITY_DESC, SEEDS_DESC, SIZE_ASC, DATE_DESC, SOURCE
+        /** Swarm health, resolution, language and streamable size combined; the default. */
+        RECOMMENDED, QUALITY_DESC, SEEDS_DESC, SIZE_ASC, DATE_DESC, SOURCE
     }
 
     private data class TorrentInputs(
@@ -77,7 +79,7 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
 
     private val rawResults = MutableStateFlow<List<UnifiedTorrent>>(emptyList())
     private val currentQualityFilter = MutableStateFlow("All")
-    private val currentSortOption = MutableStateFlow(SortOption.DATE_DESC)
+    private val currentSortOption = MutableStateFlow(SortOption.RECOMMENDED)
     private val languageFilterEnabled = MutableStateFlow(readTorrentLanguageFilterPref())
     private val searchGeneration = AtomicLong(0L)
 
@@ -86,7 +88,9 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
 
     private val tmdbApiKey get() = getApplication<Application>()
         .getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
-        .getString("tmdb_api_key", BuildConfig.TMDB_API_KEY).orEmpty()
+        .getString("tmdb_api_key", null)
+        ?.takeIf(String::isNotBlank)
+        ?: BuildConfig.TMDB_API_KEY
     private val tmdbConfigured get() = tmdbApiKey.isNotBlank()
 
     private var searchJob: Job? = null
@@ -154,78 +158,71 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
             var completedNormally = false
 
             try {
-                val resolvedMovie = resolveImdbId(movie)
+                val resolvedMovie = resolveTmdbDetails(movie)
                 ensureCurrent(generation)
-                // Second metadata pass: when TMDB gave no distinct localized title,
-                // resolve one through the keyless Wikipedia/Wikidata provider so the
-                // localized-language magnet indexers can be queried too.
-                val searchableMovie = enrichWithLocalizedTitle(resolvedMovie)
-                ensureCurrent(generation)
-                val cleanTitle = cleanTitle(searchableMovie.title)
-                    .ifBlank { cleanTitle(searchableMovie.originalTitle) }
-                val originalTitle = cleanTitle(searchableMovie.originalTitle)
-                val localizedTitle = cleanTitle(searchableMovie.localizedTitle)
+                val cleanTitle = cleanTitle(resolvedMovie.title)
+                    .ifBlank { cleanTitle(resolvedMovie.originalTitle) }
+                val originalTitle = cleanTitle(resolvedMovie.originalTitle)
+                val englishTitle = cleanTitle(resolvedMovie.englishTitle)
                 val language = appLanguage()
 
-                val searchFlows = buildList {
-                    add(
-                        repository.searchMovieTorrentsFlow(
-                            movieTitle = cleanTitle,
-                            year = searchableMovie.year,
-                            imdbId = searchableMovie.imdbCode,
-                            isSeries = searchableMovie.isSeries,
-                            forceRefresh = forceRefresh
-                        )
+                fun titleQuery(title: String, imdbId: String? = null) =
+                    repository.searchMovieTorrentsFlow(
+                        movieTitle = title,
+                        year = resolvedMovie.year,
+                        imdbId = imdbId,
+                        isSeries = resolvedMovie.isSeries,
+                        forceRefresh = forceRefresh
                     )
 
+                // Queries that need nothing beyond the catalogue entry start immediately.
+                val primaryFlows = buildList {
+                    add(titleQuery(cleanTitle, resolvedMovie.imdbCode))
+
                     localizedSearchSuffix(language)?.let { suffix ->
-                        if (cleanTitle.isNotBlank()) {
-                            add(
-                                repository.searchMovieTorrentsFlow(
-                                    movieTitle = "$cleanTitle $suffix multi",
-                                    year = searchableMovie.year,
-                                    imdbId = null,
-                                    isSeries = searchableMovie.isSeries,
-                                    forceRefresh = forceRefresh
-                                )
-                            )
-                        }
+                        if (cleanTitle.isNotBlank()) add(titleQuery("$cleanTitle $suffix multi"))
                     }
 
                     if (originalTitle.isNotBlank() && !originalTitle.equals(cleanTitle, ignoreCase = true)) {
-                        add(
-                            repository.searchMovieTorrentsFlow(
-                                movieTitle = originalTitle,
-                                year = searchableMovie.year,
-                                imdbId = null,
-                                isSeries = searchableMovie.isSeries,
-                                forceRefresh = forceRefresh
-                            )
-                        )
+                        add(titleQuery(originalTitle))
                     }
 
-                    // TMDB or Wikipedia localized title (e.g. the Spanish name when the
-                    // app language is Spanish). It differs from the display/original
-                    // title for translated works, so it is sent as an extra query to
-                    // the magnet-link providers (notably the Spanish-language indexers)
-                    // to surface localized releases.
-                    if (localizedTitle.isNotBlank() &&
-                        !localizedTitle.equals(cleanTitle, ignoreCase = true) &&
-                        !localizedTitle.equals(originalTitle, ignoreCase = true)
+                    if (englishTitle.isNotBlank() &&
+                        !englishTitle.equals(cleanTitle, ignoreCase = true) &&
+                        !englishTitle.equals(originalTitle, ignoreCase = true)
                     ) {
-                        add(
-                            repository.searchMovieTorrentsFlow(
-                                movieTitle = localizedTitle,
-                                year = searchableMovie.year,
-                                imdbId = null,
-                                isSeries = searchableMovie.isSeries,
-                                forceRefresh = forceRefresh
-                            )
-                        )
+                        add(titleQuery(englishTitle))
                     }
                 }
 
-                merged(searchFlows).collect { outcome ->
+                // The movie the incoming rows are matched against. It gains the Wikipedia
+                // localized title as soon as that lookup answers. Written and read only on
+                // this collector's (main) dispatcher, so a plain variable is sufficient.
+                var searchableMovie = resolvedMovie
+
+                // Second metadata pass: when TMDB gave no distinct localized title, one is
+                // resolved through the keyless Wikipedia/Wikidata provider and sent as an
+                // extra query to the magnet-link providers (notably the localized-language
+                // indexers). This lookup used to run *before* any provider was queried, so
+                // every non-English search waited for up to two Wikidata round trips before
+                // the first source was even contacted. It now runs next to the primary
+                // queries and only its own extra query waits for it.
+                val searchResults = channelFlow {
+                    primaryFlows.forEach { flow -> launch { flow.collect { send(it) } } }
+                    launch {
+                        val enriched = enrichWithLocalizedTitle(resolvedMovie)
+                        searchableMovie = enriched
+                        val localizedTitle = cleanTitle(enriched.localizedTitle)
+                        if (localizedTitle.isNotBlank() &&
+                            !localizedTitle.equals(cleanTitle, ignoreCase = true) &&
+                            !localizedTitle.equals(originalTitle, ignoreCase = true)
+                        ) {
+                            titleQuery(localizedTitle).collect { send(it) }
+                        }
+                    }
+                }
+
+                searchResults.collect { outcome ->
                     ensureCurrent(generation)
                     sourceCounts[outcome.source] = maxOf(
                         sourceCounts[outcome.source] ?: 0,
@@ -242,10 +239,11 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
                     }
 
                     if (outcome.torrents.isNotEmpty()) {
-                        val series = searchableMovie.isSeries
+                        val series = resolvedMovie.isSeries
+                        val matchMovie = searchableMovie
                         val relevant = withContext(Dispatchers.Default) {
                             outcome.torrents.asSequence()
-                                .filter { TorrentMatcher.isTorrentRelevant(it, searchableMovie) }
+                                .filter { TorrentMatcher.isTorrentRelevant(it, matchMovie) }
                                 // Only copy when the flag actually differs. `copy` builds a
                                 // brand-new instance and therefore discards the memoized
                                 // size/quality/date/sort-title keys, forcing every sort
@@ -306,20 +304,29 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         _uiState.update { it.copy(currentSort = option) }
     }
 
-    private suspend fun resolveImdbId(movie: Movie): Movie {
+    /**
+     * Resolves the IMDb id and the English title with one TMDB request, best-effort.
+     * Entries that already carry an IMDb id come from YTS, whose titles are English.
+     */
+    private suspend fun resolveTmdbDetails(movie: Movie): Movie {
         if (!movie.imdbCode.isNullOrBlank() || movie.tmdbId == null ||
             !tmdbConfigured
         ) return movie
         return try {
             val mediaType = if (movie.isSeries) "tv" else "movie"
-            val externalIds = withContext(Dispatchers.IO) {
-                RetrofitClient.getInstance(getApplication()).getTmdbExternalIds(
-                    mediaType = mediaType,
-                    tmdbId = movie.tmdbId,
-                    apiKey = tmdbApiKey,
-                )
-            }
-            movie.copy(imdbCode = externalIds.imdbId?.takeIf { it.matches(IMDB_ID) })
+            // Bounded: this single lookup gates the whole torrent search, and without a
+            // limit a stalled TMDB connection held it back for the client's 45 s call
+            // timeout. Past the budget the search simply continues by title.
+            val details = withTimeoutOrNull(IMDB_LOOKUP_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    RetrofitClient.getInstance(getApplication()).getTmdbTitleDetails(
+                        mediaType = mediaType,
+                        tmdbId = movie.tmdbId,
+                        apiKey = tmdbApiKey,
+                    )
+                }
+            } ?: return movie
+            TmdbTitleEnricher.enrich(movie, details)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -344,6 +351,13 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         val originalTitle = cleanTitle(movie.originalTitle)
         val baseTitle = displayTitle.ifBlank { originalTitle }
         if (baseTitle.isBlank()) return movie
+
+        // The display title differs from the English one, so TMDB already localized it. Looking
+        // that title up on English Wikipedia could only fail or hit an unrelated page.
+        val englishTitle = cleanTitle(movie.englishTitle)
+        if (englishTitle.isNotBlank() && !englishTitle.equals(displayTitle, ignoreCase = true)) {
+            return movie
+        }
 
         // TMDB already provided a distinct localized name for this language — keep it.
         val existing = cleanTitle(movie.localizedTitle)
@@ -444,7 +458,7 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         targetQuality = targetQuality,
         sort = sort,
         languageFilter = languageFilter,
-        appLanguage = if (languageFilter) appLanguage() else ""
+        appLanguage = appLanguage()
     )
 
     private fun updateIfCurrent(
@@ -482,9 +496,6 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         .replace(WHITESPACE, " ")
         .trim()
 
-    private fun merged(flows: List<Flow<io.github.flavyu22.movietorrentsearchtv.data.scraper.SourceSearchResult>>) =
-        if (flows.size == 1) flows.first() else merge(*flows.toTypedArray())
-
     private companion object {
         val DUPLICATE_PREFERENCE: Comparator<UnifiedTorrent> = Comparator { first, second ->
             val byYts = first.source.equals("YTS", ignoreCase = true)
@@ -499,7 +510,7 @@ class AggregatedTorrentViewModel(application: Application) : AndroidViewModel(ap
         const val APP_PREFS = "app_prefs"
         const val APP_LANGUAGE = "app_language"
         const val TORRENT_LANGUAGE_FILTER = "torrent_language_filter"
-        val IMDB_ID = Regex("tt\\d{5,12}", RegexOption.IGNORE_CASE)
+        const val IMDB_LOOKUP_TIMEOUT_MS = 6_000L
         val NON_TITLE_CHARS = Regex("[^\\p{L}\\p{N}\\s]")
         val WHITESPACE = Regex("\\s+")
     }

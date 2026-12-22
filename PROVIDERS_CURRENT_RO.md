@@ -1,7 +1,37 @@
-# Provideri activi — 19 septembrie 2026
+# Provideri activi — actualizat 26 noiembrie 2026
 
-Sunt active cinci surse: YTS, EZTV, TPB, Solid și TorrentsCSV. Rutracker se înregistrează
-doar când `RUTRACKER_API_KEY` este configurată, deci cinci sau șase în funcție de build.
+Sunt active șase surse: YTS, EZTV, TPB, Solid, TorrentsCSV și **TheRARBG** (nou). Rutracker
+se înregistrează doar când `RUTRACKER_API_KEY` este configurată, deci șase sau șapte în
+funcție de build.
+
+## Provider adăugat pe 2026-11-26: TheRARBG
+
+- **Gazdă:** `https://therarbg.to`, fără cheie. Folosește varianta JSON a listei:
+  `GET /get-posts/keywords:{interogare}[:category:Movies|TV]:format:json/`.
+- **De ce:** pentru „Iron Man 2008”, 34 din cele 50 de hash-uri nu existau în TPB. În
+  emulator, ecranul Iron Man a trecut de la 27 la **178** de torrente, iar primul rând (cel
+  mai recent) vine din TheRARBG.
+- **Căutare IMDb:** id-ul `tt…` este trimis ca termen de căutare, nu prin filtrul `imdb:`.
+  Serverul ignoră acel filtru și întoarce catalogul nefiltrat, inclusiv XXX. TheRARBG este
+  în `IMDB_AWARE_SOURCES`.
+- **Siguranță:**
+  - Sunt păstrate doar categoriile Movies, TV și Anime.
+  - Hash-ul este validat cu `[a-f0-9]{40}`, iar magnetul este construit local din el.
+  - Linkul de detaliu este construit doar din cheia `pk`, validată.
+  - Caracterele `:`, `/` și `\` din interogare sunt înlocuite cu spații. `:` ar porni un
+    filtru nou: „Dune: Part Two” întorcea Dune (1984).
+- **Link de detaliu:** site-ul întoarce 404 pentru `/post-detail/{cheie}/` fără un slug, așa că slug-ul este generat din titlu.
+- **Teste:** `TheRarbgScraperTest` (7 teste).
+- **Verificat pe tableta Huawei:** Iron Man listează 178 de torrente, pagina TheRARBG se deschide, iar un release TheRARBG pornește în OxigenPlayer prin TorrServer.
+
+### Verificați și neadăugați (2026-11-26)
+
+- **Knaben** (`api.knaben.org`) funcționează, dar ~95% din rezultate vin din TPB, care
+  este deja activ. Poate fi adăugat opțional.
+- **Nu răspund din rețeaua de test** (DNS/conexiune eșuată): BitSearch, TorrentGalaxy,
+  MagnetDL, BTDig, ext, bt4g, torrentdownload, kat, torrentz2, tpb.party.
+- **LimeTorrents:** buclă de redirect.
+- **idope, torlock, uindex:** HTTP 403.
 
 ## De ce lista a fost scurtată
 

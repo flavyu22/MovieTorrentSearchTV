@@ -22,7 +22,7 @@ interface MovieApiService {
         @Query("minimum_rating") minimumRating: Int? = null,
         @Query("sort_by") sortBy: String = "year",
         @Query("order_by") orderBy: String = "desc",
-        @Query("limit") limit: Int = 49,
+        @Query("limit") limit: Int = 48,
         @Query("page") page: Int = 1
     ): YtsResponse
 
@@ -89,12 +89,14 @@ interface MovieApiService {
         @Query("language") language: String = "en-US"
     ): TmdbSeriesResponse
 
-    @GET("${RemoteHosts.TMDB_API_BASE_URL}{mediaType}/{tmdbId}/external_ids")
-    suspend fun getTmdbExternalIds(
+    @GET("${RemoteHosts.TMDB_API_BASE_URL}{mediaType}/{tmdbId}")
+    suspend fun getTmdbTitleDetails(
         @Path("mediaType") mediaType: String,
         @Path("tmdbId") tmdbId: Long,
         @Query("api_key") apiKey: String,
-    ): TmdbExternalIds
+        @Query("language") language: String = "en-US",
+        @Query("append_to_response") append: String = "external_ids,alternative_titles",
+    ): TmdbTitleDetails
 }
 
 data class UpdateInfo(

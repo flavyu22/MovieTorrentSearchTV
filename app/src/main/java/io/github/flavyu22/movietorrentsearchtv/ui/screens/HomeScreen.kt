@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tv
@@ -100,9 +101,25 @@ import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixHeaderButton
 import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixPaginationButton
 import io.github.flavyu22.movietorrentsearchtv.ui.components.gridPosterUrl
 import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.AboutDialog
+import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.AppAlertDialog
+import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.BackupDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.AlmostBlack
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.Grey
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.SoftBlue
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.TextPrimary
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Outline
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Surface1
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.foundation.layout.widthIn
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AppViewModel
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.MovieViewModel
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.TorrserverViewModel
@@ -155,6 +172,7 @@ fun MovieSearchApp(
     var showAboutDialog      by remember { mutableStateOf(false) }
     var showTorrserverDialog by remember { mutableStateOf(false) }
     var showTmdbDialog       by remember { mutableStateOf(false) }
+    var showBackupDialog     by remember { mutableStateOf(false) }
     
     LaunchedEffect(viewModel) {
         if (uiState.movies.isEmpty() && !uiState.isLoading) {
@@ -225,9 +243,11 @@ fun MovieSearchApp(
     if (showTorrserverDialog) {
         TorrserverSettingsDialog(
             s = s,
-            viewModel = viewModel,
             onDismiss = { showTorrserverDialog = false },
         )
+    }
+    if (showBackupDialog) {
+        BackupDialog(s, viewModel, onDismiss = { showBackupDialog = false })
     }
     if (showTmdbDialog) {
         TmdbSettingsDialog(
@@ -260,6 +280,7 @@ fun MovieSearchApp(
                 onShowAbout = { showAboutDialog = true },
                 onShowTorrserver = { showTorrserverDialog = true },
                 onShowTmdb = { showTmdbDialog = true },
+                onShowBackup = { showBackupDialog = true },
                 onLogoutRequest = onLogoutRequest,
                 onShowHistory = onHistoryRequest,
                 onShowFavorites = onFavoritesRequest,
@@ -437,6 +458,9 @@ private fun MovieGrid(
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
 ) {
+    // The SERIES marker only carries information when the grid mixes movies and series
+    // (My List, History, search); on the all-series catalogue it was the same stamp on every card.
+    val showTypeBadge = remember(movies) { movies.any { !it.isSeries } }
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     val resultSignature = remember(movies, currentPage, isHistoryMode, isFavoritesMode) {
         val modeHash = when {
@@ -448,6 +472,7 @@ private fun MovieGrid(
             hash * 1_000_003L + movie.id
         }
     }
+    var lastDisplayedIds by remember { mutableStateOf(emptyList<Long>()) }
     var lastDisplayedResultSignature by rememberSaveable { mutableStateOf<Long?>(null) }
 
     // Scroll only when a completed result set actually changes. Editing the query no longer
@@ -456,7 +481,14 @@ private fun MovieGrid(
         if (!isLoading && !error && movies.isNotEmpty() &&
             lastDisplayedResultSignature != resultSignature
         ) {
-            gridState.scrollToItem(0)
+            // A slower source only appends cards; jumping to the top would pull the grid away
+            // from whoever is already browsing it.
+            val ids = movies.map(Movie::id)
+            val onlyAppended = lastDisplayedIds.isNotEmpty() &&
+                ids.size > lastDisplayedIds.size &&
+                ids.subList(0, lastDisplayedIds.size) == lastDisplayedIds
+            if (!onlyAppended) gridState.scrollToItem(0)
+            lastDisplayedIds = ids
             lastDisplayedResultSignature = resultSignature
         }
     }
@@ -566,17 +598,24 @@ private fun MovieGrid(
                 )
             }
         } else if (isEmptyResult) {
+            // History used to fall through to the torrent-list text "No sources found.", which
+            // reads as an error on a screen that is simply empty.
+            val emptyMessage = when {
+                isFavoritesMode -> s.myListEmpty
+                isHistoryMode -> s.historyEmpty
+                else -> s.noSources
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .semantics {
                         liveRegion = LiveRegionMode.Polite
-                        contentDescription = if (isFavoritesMode) s.myListEmpty else s.noSources
+                        contentDescription = emptyMessage
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (isFavoritesMode) s.myListEmpty else s.noSources,
+                    text = emptyMessage,
                     color = Color.White,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
@@ -585,7 +624,8 @@ private fun MovieGrid(
         } else {
             LazyVerticalGrid(
                 state = gridState,
-                columns = GridCells.Adaptive(minSize = 142.dp),
+                // Fixed 6 columns so every catalogue page (PAGE_SIZE = 48) ends on a full row.
+                columns = GridCells.Fixed(6),
                 contentPadding = PaddingValues(bottom = 32.dp, top = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -616,6 +656,7 @@ private fun MovieGrid(
                         isTargetFocus = movie.id == focusTargetMovieId,
                         posterWidthPx = posterWidthPx,
                         posterHeightPx = posterHeightPx,
+                        showTypeBadge = showTypeBadge,
                     )
                 }
                 if (!isHistoryMode && !isFavoritesMode) {
@@ -643,6 +684,7 @@ fun NetflixMovieCard(
     isTargetFocus: Boolean = false,
     posterWidthPx: Int = 300,
     posterHeightPx: Int = 450,
+    showTypeBadge: Boolean = true,
 ) {
     val context = LocalContext.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -701,10 +743,11 @@ fun NetflixMovieCard(
         isFocused = isFocused,
         scale = 1f,
         isSeries = movie.isSeries,
-        label = if (movie.isSeries) s.seriesLabel else s.movieLabel,
+        label = if (movie.isSeries && showTypeBadge) s.seriesLabel else if (movie.isSeries) "" else s.movieLabel,
         year = movie.year?.toString(),
         genre = movie.genres?.firstOrNull(),
         quality = quality,
+        rating = movie.rating,
         fallbackTitle = s.genericMovie,
         interactionSource = interactionSource,
         onClick = stableOnClick,
@@ -755,6 +798,7 @@ private fun HomeHeader(
     onShowAbout: () -> Unit,
     onShowTorrserver: () -> Unit,
     onShowTmdb: () -> Unit,
+    onShowBackup: () -> Unit,
     onLogoutRequest: () -> Unit,
     onShowHistory: () -> Unit,
     onShowFavorites: () -> Unit,
@@ -771,7 +815,7 @@ private fun HomeHeader(
 
     // Filters are passed in as plain values rather than the whole MovieUiState: the state
     // object carries the full movie list, so comparing it on every recomposition walked
-    // all ~49 rows (18 fields each) even though the header only reads these few fields.
+    // all ~48 rows (18 fields each) even though the header only reads these few fields.
     val isCollectionMode = isHistoryMode || isFavoritesMode
 
     val voiceLauncher = rememberLauncherForActivityResult(
@@ -789,6 +833,21 @@ private fun HomeHeader(
                 )
             }
         }
+    }
+
+    var confirmClear by remember(isFavoritesMode, isHistoryMode) { mutableStateOf(false) }
+    if (confirmClear) {
+        AppAlertDialog(
+            title = if (isFavoritesMode) s.clearMyList else s.clearHistory,
+            message = if (isFavoritesMode) s.clearMyListConfirm else s.clearHistoryConfirm,
+            confirmText = s.yes,
+            dismissText = s.no,
+            onConfirm = {
+                confirmClear = false
+                if (isFavoritesMode) viewModel.clearFavorites() else viewModel.clearHistory()
+            },
+            onDismiss = { confirmClear = false },
+        )
     }
 
     externalActionError?.let { message ->
@@ -855,6 +914,7 @@ private fun HomeHeader(
                 onSeries = { showMenu = false; viewModel.loadPopularMovies(isSeries = true) },
                 onSettings = { showMenu = false; onShowTorrserver() },
                 onTmdbSettings = { showMenu = false; onShowTmdb() },
+                onBackup = { showMenu = false; onShowBackup() },
                 onFavorites = { showMenu = false; onShowFavorites() },
                 onHistory = { showMenu = false; onShowHistory() },
                 onLangMenu = { showLangMenu = true },
@@ -956,7 +1016,7 @@ private fun HomeHeader(
             FocusableIconButton(
                     icon = Icons.Default.Delete,
                     contentDescription = if (isFavoritesMode) s.clearMyList else s.clearHistory,
-                    onClick = { if (isFavoritesMode) viewModel.clearFavorites() else viewModel.clearHistory() },
+                    onClick = { confirmClear = true },
                     tintNormal = Color.Gray,
                     tintFocused = Color.Black,
                 )
@@ -1057,6 +1117,7 @@ private fun HomeDropdownMenu(
     onSeries: () -> Unit,
     onSettings: () -> Unit,
     onTmdbSettings: () -> Unit,
+    onBackup: () -> Unit,
     onFavorites: () -> Unit,
     onHistory: () -> Unit,
     onLangMenu: () -> Unit,
@@ -1065,48 +1126,95 @@ private fun HomeDropdownMenu(
     onLogout: () -> Unit,
     onBackFromLang: () -> Unit,
 ) {
+    val danger = Color(0xFFE53935)
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
-        modifier = Modifier.background(Color(0xFF1E1E1E)),
+        shape = RoundedCornerShape(12.dp),
+        containerColor = Surface1,
+        border = BorderStroke(1.dp, Outline),
+        modifier = Modifier.widthIn(min = 200.dp),
     ) {
         if (!showLangMenu) {
-            DropdownMenuItem(text = { Text(s.movies, color = Color.White) }, onClick = onMovies, leadingIcon = { Icon(Icons.Default.Movie, null, tint = SoftBlue) })
-            DropdownMenuItem(text = { Text(s.series, color = Color.White) }, onClick = onSeries, leadingIcon = { Icon(Icons.Default.Tv, null, tint = SoftBlue) })
-            HorizontalDivider(color = Color.DarkGray)
-            DropdownMenuItem(text = { Text(s.myList, color = Color.White) }, onClick = onFavorites, leadingIcon = { Icon(Icons.Default.Favorite, null, tint = SoftBlue) })
-            DropdownMenuItem(text = { Text(s.history, color = Color.White) }, onClick = onHistory, leadingIcon = { Icon(Icons.Default.History, null, tint = SoftBlue) })
-            DropdownMenuItem(text = { Text(s.torrserverSettings, color = Color.White) }, onClick = onSettings, leadingIcon = { Icon(Icons.Default.Settings, null, tint = SoftBlue) })
-            DropdownMenuItem(text = { Text(s.tmdbSettings, color = Color.White) }, onClick = onTmdbSettings, leadingIcon = { Icon(Icons.Default.Settings, null, tint = SoftBlue) })
-            
-            // Preferred player clearing option
+            CompactMenuItem(s.movies, Icons.Default.Movie, onMovies)
+            CompactMenuItem(s.series, Icons.Default.Tv, onSeries)
+            MenuDivider()
+            CompactMenuItem(s.myList, Icons.Default.Favorite, onFavorites)
+            CompactMenuItem(s.history, Icons.Default.History, onHistory)
+            CompactMenuItem(s.torrserverSettings, Icons.Default.Settings, onSettings)
+            CompactMenuItem(s.tmdbSettings, Icons.Default.Settings, onTmdbSettings)
+            CompactMenuItem(s.backup, Icons.Default.Save, onBackup)
             val context = LocalContext.current
-            DropdownMenuItem(
-                text = { Text(s.clearPreferredPlayer, color = Color.White) },
-                onClick = { 
-                    onDismiss()
-                    PreferredPlayerStore.clear(context)
-                },
-                leadingIcon = { Icon(Icons.Default.PlayArrow, null, tint = SoftBlue) }
-            )
-
-            DropdownMenuItem(text = { Text(s.changeLanguage, color = Color.White) }, onClick = onLangMenu, leadingIcon = { Icon(Icons.Default.Language, null, tint = SoftBlue) })
-            DropdownMenuItem(text = { Text(s.about, color = Color.White) }, onClick = onAbout, leadingIcon = { Icon(Icons.Default.Info, null, tint = SoftBlue) })
-            HorizontalDivider(color = Color.DarkGray)
-            DropdownMenuItem(
-                text = { Text(s.logout, color = Color(0xFFE53935)) },
-                onClick = onLogout,
-                leadingIcon = { Icon(Icons.AutoMirrored.Filled.ExitToApp, null, tint = Color(0xFFE53935)) },
-            )
+            CompactMenuItem(s.clearPreferredPlayer, Icons.Default.PlayArrow, {
+                onDismiss()
+                PreferredPlayerStore.clear(context)
+            })
+            CompactMenuItem(s.changeLanguage, Icons.Default.Language, onLangMenu)
+            CompactMenuItem(s.about, Icons.Default.Info, onAbout)
+            MenuDivider()
+            CompactMenuItem(s.logout, Icons.AutoMirrored.Filled.ExitToApp, onLogout, tint = danger, textColor = danger)
         } else {
-            DropdownMenuItem(text = { Text(s.back, color = Grey) }, onClick = onBackFromLang, leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Grey) })
+            CompactMenuItem(s.back, Icons.AutoMirrored.Filled.ArrowBack, onBackFromLang, tint = Grey, textColor = Grey)
+            MenuDivider()
             Translations.forEach { (code, trans) ->
-                DropdownMenuItem(
-                    text = { Text(trans.langName, color = if (langCode == code) SoftBlue else Color.White) },
+                val current = langCode == code
+                CompactMenuItem(
+                    text = trans.langName,
+                    icon = if (current) Icons.Default.Check else null,
                     onClick = { onLangSelect(code) },
+                    textColor = if (current) SoftBlue else TextPrimary,
                 )
             }
         }
+    }
+}
+
+/**
+ * 36dp menu row. Material's DropdownMenuItem is 48dp with 24dp icons and 16sp text, which on
+ * a 540dp-tall TV made the overflow menu fill most of the screen.
+ */
+@Composable
+private fun CompactMenuItem(
+    text: String,
+    icon: ImageVector?,
+    onClick: () -> Unit,
+    tint: Color = SoftBlue,
+    textColor: Color = TextPrimary,
+) {
+    DropdownMenuItem(
+        text = { Text(text, color = textColor, fontSize = 14.sp, maxLines = 1) },
+        onClick = onClick,
+        leadingIcon = icon?.let { { Icon(it, null, tint = tint, modifier = Modifier.size(18.dp)) } }
+            ?: { Spacer(Modifier.size(18.dp)) },
+        modifier = Modifier.height(36.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp),
+    )
+}
+
+@Composable
+private fun MenuDivider() {
+    HorizontalDivider(color = Outline, modifier = Modifier.padding(vertical = 4.dp))
+}
+
+/** Dialog text button with a visible D-pad focus state (white pill, dark text). */
+@Composable
+private fun DialogActionButton(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    TextButton(
+        onClick = onClick,
+        modifier = modifier,
+        interactionSource = interaction,
+        colors = ButtonDefaults.textButtonColors(
+            containerColor = if (focused) Color.White else Color.Transparent,
+        ),
+    ) {
+        Text(text, color = if (focused) Color.Black else color, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -1114,14 +1222,17 @@ private fun HomeDropdownMenu(
 @Composable
 private fun TorrserverSettingsDialog(
     s: AppStrings,
-    viewModel: MovieViewModel,
     onDismiss: () -> Unit,
 ) {
     val torrserverViewModel: TorrserverViewModel = viewModel()
     val config by torrserverViewModel.config.collectAsStateWithLifecycle()
 
+    // TorrserverViewModel persists the selection itself and MovieViewModel observes the same
+    // preference, so nothing is written from here. The previous unconditional
+    // `saveTorrserverAddress(config.primaryAddress)` ran every time the dialog opened: with no
+    // server configured it stored an explicit "disabled" revision (turning auto-discovery off
+    // for good) and it could wipe an address auto-discovery had just found.
     LaunchedEffect(config.primaryAddress) {
-        viewModel.saveTorrserverAddress(config.primaryAddress)
         if (config.primaryAddress.isNotEmpty()) {
             torrserverViewModel.testConnection(config.primaryAddress)
         }
@@ -1143,6 +1254,11 @@ private fun TmdbSettingsDialog(
 ) {
     var key by remember { mutableStateOf(currentKey) }
     val focusRequester = remember { FocusRequester() }
+    // Read-only until OK is pressed: an editable field focused on open pops the IME at once
+    // and the D-pad can no longer reach Save/Cancel (same trap the login screen had).
+    var editing by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val saveFocus = remember { FocusRequester() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1153,7 +1269,33 @@ private fun TmdbSettingsDialog(
                     value = key,
                     onValueChange = { key = it },
                     label = { Text("API Key", color = Color.Gray) },
-                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+                    readOnly = !editing,
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { if (!it.isFocused) editing = false }
+                        .onPreviewKeyEvent { event ->
+                            val ok = event.key == Key.DirectionCenter || event.key == Key.Enter ||
+                                event.key == Key.NumPadEnter
+                            // A text field swallows DPAD_DOWN, so Save/Cancel were unreachable.
+                            if (event.key == Key.DirectionDown && event.type == KeyEventType.KeyDown) {
+                                editing = false
+                                keyboard?.hide()
+                                // Generic focus search finds nothing below the field inside
+                                // AlertDialog, so jump to Save explicitly.
+                                runCatching { saveFocus.requestFocus() }
+                                true
+                            } else if (!editing && ok) {
+                                if (event.type == KeyEventType.KeyUp) {
+                                    editing = true
+                                    keyboard?.show()
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White,
@@ -1162,21 +1304,17 @@ private fun TmdbSettingsDialog(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Introduceți cheia v3 API de pe themoviedb.org pentru a activa catalogul complet de seriale și postere de înaltă calitate.",
+                    s.tmdbKeyHint,
                     color = Color.Gray,
                     fontSize = 12.sp
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(key); onDismiss() }) {
-                Text(s.save, color = SoftBlue)
-            }
+            DialogActionButton(s.save, SoftBlue, Modifier.focusRequester(saveFocus)) { onSave(key); onDismiss() }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(s.cancel, color = Color.Gray)
-            }
+            DialogActionButton(s.cancel, Color.Gray, onClick = onDismiss)
         },
         containerColor = Color(0xFF1A1A1A),
     )

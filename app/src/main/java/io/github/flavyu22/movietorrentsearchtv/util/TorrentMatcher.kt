@@ -57,6 +57,10 @@ object TorrentMatcher {
             .append('\u0000')
             .append(movie.localizedTitle)
             .append('\u0000')
+            .append(movie.englishTitle)
+            .append('\u0000')
+            .append(movie.alternativeTitles)
+            .append('\u0000')
             .append(movie.year)
             .append('\u0000')
             .append(movie.isSeries)
@@ -81,7 +85,9 @@ object TorrentMatcher {
         val torrentTokens = tokenize(torrent.title.replaceFirst(BRACKET_PREFIX, ""))
         if (torrentTokens.isEmpty()) return false
 
-        val titleVariants = listOfNotNull(movie.title, movie.originalTitle, movie.localizedTitle)
+        val titleVariants = (listOfNotNull(
+            movie.title, movie.originalTitle, movie.localizedTitle, movie.englishTitle,
+        ) + movie.alternativeTitles.orEmpty())
             .map(::tokenize)
             .filter(List<String>::isNotEmpty)
             .distinct()
@@ -141,7 +147,7 @@ object TorrentMatcher {
     // matched as whole words only, so "grove" never matches "gr".
     private val LANGUAGE_TOKENS: Map<String, Set<String>> = mapOf(
         "EN" to setOf("en", "eng", "english"),
-        "RO" to setOf("ro", "rom", "romana", "romanian"),
+        "RO" to setOf("ro", "rom", "romana", "romanian", "rosub", "rosubbed", "subro"),
         "IT" to setOf("it", "ita", "italian", "italiano"),
         "ES" to setOf("es", "spa", "spanish", "espanol", "castellano", "latino", "latin"),
         "FR" to setOf("fr", "fra", "fre", "french", "francais", "truefrench", "vf", "vfi", "vostfr"),
@@ -166,42 +172,127 @@ object TorrentMatcher {
      */
     fun detectTitleLanguage(title: String?): String? {
         if (title.isNullOrBlank()) return null
+        val tags = releaseLanguageTags(title)
+        if (tags.multi) return null
+        return tags.languages.firstOrNull()
+    }
+
+    private class LanguageTags(val languages: Set<String>, val multi: Boolean)
+
+    /**
+     * Language markers of a release name. Only the release-tag part is read: when the name
+     * carries a year, everything before it is the film title, so "It (2017)" is not Italian
+     * and "El Camino 2019" is not Greek. Without a year the whole name is scanned, but
+     * two-letter codes are then ignored because they collide with ordinary title words.
+     */
+    private fun releaseLanguageTags(title: String): LanguageTags {
         val tokens = tokenize(title)
-        if (tokens.any { it in MULTI_LANGUAGE_TOKENS }) return null
-        return tokens.firstNotNullOfOrNull { TOKEN_TO_LANGUAGE[it] }
+        val yearIndex = tokens.indexOfFirst { it.toReleaseYearOrNull() != null }
+        val scanned = if (yearIndex >= 0) {
+            tokens.subList(yearIndex + 1, tokens.size)
+        } else {
+            tokens.filter { it.length > 2 }
+        }
+        val languages = scanned.mapNotNullTo(LinkedHashSet()) { TOKEN_TO_LANGUAGE[it] }
+        return LanguageTags(languages, tokens.any { it in MULTI_LANGUAGE_TOKENS })
     }
 
     /**
-     * Language filter rule: a torrent passes when its title is untagged, a
-     * multi-language release, or tagged with [appLanguage]. Only torrents whose
-     * release language is recognizably a different one are rejected.
+     * "Only my language" rule.
+     *
+     * - A release tagged with [appLanguage] always passes (incl. a MULTi that lists it).
+     * - English: untagged releases are effectively English, and a MULTi keeps the original
+     *   (usually English) audio, so both pass; releases tagged only with other languages
+     *   (ITA, LAT, RUS…) are hidden.
+     * - Any other language: untagged releases are almost always English, so they are hidden;
+     *   a MULTi passes only when it lists no languages (it may carry the wanted dub).
+     *
+     * The previous rule hid only releases explicitly tagged with a *different* language, so
+     * in practice the filter removed one or two rows and looked broken.
      */
     fun matchesAppLanguage(title: String?, appLanguage: String): Boolean {
         if (appLanguage.isBlank()) return true
-        val detected = detectTitleLanguage(title) ?: return true
-        return detected.equals(appLanguage, ignoreCase = true)
+        if (title.isNullOrBlank()) return appLanguage.equals("EN", ignoreCase = true)
+        val wanted = appLanguage.uppercase(Locale.ROOT)
+        val tags = releaseLanguageTags(title)
+        if (wanted in tags.languages) return true
+        return if (wanted == "EN") {
+            tags.languages.isEmpty() || tags.multi
+        } else {
+            tags.multi && tags.languages.isEmpty()
+        }
+    }
+
+    /** Stricter than [matchesAppLanguage]: a bare MULTi/Dual tag does not prove the language. */
+    fun isInAppLanguage(title: String, appLanguage: String): Boolean {
+        val wanted = appLanguage.uppercase(Locale.ROOT)
+        return if (wanted == "EN") {
+            matchesAppLanguage(title, wanted)
+        } else {
+            wanted in releaseLanguageTags(title).languages
+        }
     }
 
     private fun findOrderedMatch(torrentTokens: List<String>, targetTokens: List<String>): TitleMatch? {
         val meaningfulTarget = targetTokens.filterNot { it in STOP_WORDS }
             .ifEmpty { targetTokens }
-        val matchedIndices = ArrayList<Int>(meaningfulTarget.size)
-        var searchFrom = 0
-
-        for (targetToken in meaningfulTarget) {
-            val index = (searchFrom until torrentTokens.size)
-                .firstOrNull { torrentTokens[it] == targetToken }
-                ?: return null
-            // Words skipped inside a title may only be articles/prepositions. This
-            // accepts "Lord of the Rings" without matching unrelated bag-of-words.
-            if (matchedIndices.isNotEmpty()) {
-                val gap = torrentTokens.subList(matchedIndices.last() + 1, index)
-                if (gap.any { it !in STOP_WORDS }) return null
-            }
-            matchedIndices += index
-            searchFrom = index + 1
+        for (start in torrentTokens.indices) {
+            matchFrom(torrentTokens, start, meaningfulTarget, 0)
+                ?.let { return TitleMatch(meaningfulTarget, it) }
         }
-        return TitleMatch(meaningfulTarget, matchedIndices)
+        return null
+    }
+
+    /**
+     * Matches [target] from [targetIndex] on, beginning exactly at [tokenIndex]; returns the
+     * matched torrent indices. Words may be joined or split differently on the two sides
+     * ("Spider-Man" / "Spiderman", "Schindler's" / "Schindler s"). Words skipped inside a title
+     * may only be articles/prepositions: this accepts "Lord of the Rings" without matching an
+     * unrelated bag of words.
+     */
+    private fun matchFrom(
+        tokens: List<String>,
+        tokenIndex: Int,
+        target: List<String>,
+        targetIndex: Int,
+    ): List<Int>? {
+        if (targetIndex == target.size) return emptyList()
+        if (tokenIndex >= tokens.size) return null
+
+        fun rest(tokensUsed: Int, targetsUsed: Int): List<Int>? {
+            val used = (tokenIndex until tokenIndex + tokensUsed).toList()
+            if (targetIndex + targetsUsed == target.size) return used
+            var next = tokenIndex + tokensUsed
+            while (next < tokens.size) {
+                matchFrom(tokens, next, target, targetIndex + targetsUsed)?.let { return used + it }
+                if (tokens[next] !in STOP_WORDS) return null
+                next++
+            }
+            return null
+        }
+
+        val token = tokens[tokenIndex]
+        val wanted = target[targetIndex]
+        if (token == wanted) rest(1, 1)?.let { return it }
+        if (token.length > wanted.length && token.startsWith(wanted)) {
+            joinedCount(target, targetIndex, token)?.let { count -> rest(1, count)?.let { return it } }
+        } else if (wanted.length > token.length && wanted.startsWith(token)) {
+            joinedCount(tokens, tokenIndex, wanted)?.let { count -> rest(count, 1)?.let { return it } }
+        }
+        return null
+    }
+
+    /** How many consecutive [parts] from [from] concatenate to [whole], or null. */
+    private fun joinedCount(parts: List<String>, from: Int, whole: String): Int? {
+        if (whole.length < MIN_JOINED_WORD_LENGTH) return null
+        var offset = 0
+        for (count in 1..MAX_JOINED_PARTS) {
+            val part = parts.getOrNull(from + count - 1) ?: return null
+            if (!whole.startsWith(part, offset)) return null
+            offset += part.length
+            if (offset == whole.length) return count
+        }
+        return null
     }
 
     private fun countTitleExtras(tokens: List<String>, match: TitleMatch): Int {
@@ -262,14 +353,36 @@ object TorrentMatcher {
         val tokens = TOKEN_REGEX.findAll(normalizeText(value))
             .map { it.value }
             .toList()
+            .let(::joinInitials)
         if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) tokenCache.clear()
         tokenCache[value] = tokens
         return tokens
     }
 
+    /** "S.W.A.T." and "M.A.S.H" become one word; shorter runs of letters stay as they are. */
+    private fun joinInitials(tokens: List<String>): List<String> {
+        fun isInitial(token: String) = token.length == 1 && token[0].isLetter()
+        if (tokens.count(::isInitial) < MIN_INITIALS) return tokens
+        val result = ArrayList<String>(tokens.size)
+        var index = 0
+        while (index < tokens.size) {
+            var end = index
+            while (end < tokens.size && isInitial(tokens[end])) end++
+            if (end - index >= MIN_INITIALS) {
+                result += tokens.subList(index, end).joinToString("")
+                index = end
+            } else {
+                result += tokens[index++]
+            }
+        }
+        return result
+    }
+
     private fun normalizeText(value: String): String = Normalizer
         .normalize(value, Normalizer.Form.NFD)
         .replace(COMBINING_MARKS, "")
+        // Release names drop the apostrophe: "Schindler's List" is "Schindlers.List".
+        .replace(APOSTROPHES, "")
         .lowercase(Locale.ROOT)
 
     /**
@@ -307,6 +420,7 @@ object TorrentMatcher {
 
     private val TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+")
     private val COMBINING_MARKS = Regex("\\p{Mn}+")
+    private val APOSTROPHES = Regex("['\u2018\u2019\u02BC\u0060\u00B4]")
     private val BRACKET_PREFIX = Regex("""^\s*\[[^]]{1,32}]\s*""")
     private val EPISODE_TOKEN = Regex("""s\d{1,2}(?:e\d{1,3})?""")
     private val STOP_WORDS = setOf(
@@ -331,6 +445,9 @@ object TorrentMatcher {
         "MEJORTORRENT", "ELITETORRENT", "DIVXTOTAL", "DONTORRENT", "GRANTORRENT",
         "ESTRENOSTORRENT"
     )
+    private const val MIN_JOINED_WORD_LENGTH = 4
+    private const val MAX_JOINED_PARTS = 3
+    private const val MIN_INITIALS = 3
     private const val MIN_RELEASE_YEAR = 1870
     private const val MAX_CACHE_ENTRIES = 2_000
     private const val MAX_TOKEN_CACHE_ENTRIES = 4_000

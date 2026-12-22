@@ -3,6 +3,12 @@ package io.github.flavyu22.movietorrentsearchtv.data.scraper
 import io.github.flavyu22.movietorrentsearchtv.model.TorrentSource
 import io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts
 import io.github.flavyu22.movietorrentsearchtv.model.UnifiedTorrent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,12 +41,44 @@ class EztvScraper(private val client: OkHttpClient) : TorrentScraper {
     override suspend fun searchByImdb(imdbId: String): List<UnifiedTorrent> {
         val digits = imdbId.trim().removePrefix("tt")
         require(digits.isNotEmpty() && digits.all(Char::isDigit)) { "Invalid IMDb id" }
-        val request = Request.Builder()
-            .url("${RemoteHosts.EZTV_API_URL}?imdb_id=$digits&limit=$RESULT_LIMIT&page=1")
+        val firstBody = fetchPage(digits, page = 1)
+        val firstPage = parseEztvResponse(firstBody)
+        val pageCount = pageCount(JSONObject(firstBody).optInt("torrents_count", 0))
+        if (pageCount <= 1) return firstPage
+
+        // Pages are newest-first, so reading only the first one hid every older season of a
+        // long show. The extra pages are best-effort: one that fails, or misses the budget
+        // (kept below the aggregator's per-source timeout), never discards the others.
+        val pages = arrayOfNulls<List<UnifiedTorrent>>(pageCount)
+        pages[0] = firstPage
+        val permits = Semaphore(PARALLEL_PAGES)
+        withTimeoutOrNull(EXTRA_PAGES_TIMEOUT_MS) {
+            coroutineScope {
+                for (page in 2..pageCount) launch {
+                    permits.withPermit {
+                        try {
+                            pages[page - 1] = parseEztvResponse(fetchPage(digits, page))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Best-effort page.
+                        }
+                    }
+                }
+            }
+        }
+        return pages.filterNotNull().flatten().distinctBy(UnifiedTorrent::infoHash)
+    }
+
+    private suspend fun fetchPage(digits: String, page: Int): String = client.awaitBody(
+        Request.Builder()
+            .url("${RemoteHosts.EZTV_API_URL}?imdb_id=$digits&limit=$RESULT_LIMIT&page=$page")
             .get()
             .build()
-        return parseEztvResponse(client.awaitBody(request))
-    }
+    )
+
+    internal fun pageCount(totalRows: Int): Int =
+        ((totalRows.coerceAtLeast(0) + RESULT_LIMIT - 1) / RESULT_LIMIT).coerceIn(1, MAX_PAGES)
 
     internal fun parseEztvResponse(body: String): List<UnifiedTorrent> {
         val root = JSONObject(body)
@@ -110,6 +148,10 @@ class EztvScraper(private val client: OkHttpClient) : TorrentScraper {
 
     private companion object {
         const val RESULT_LIMIT = 100
+        /** 2,000 releases: covers even Grey's Anatomy (1,549) while bounding memory. */
+        const val MAX_PAGES = 20
+        const val PARALLEL_PAGES = 4
+        const val EXTRA_PAGES_TIMEOUT_MS = 5_000L
         val IMDB_IN_QUERY = Regex("""(?i)\btt\d{5,10}\b""")
     }
 }

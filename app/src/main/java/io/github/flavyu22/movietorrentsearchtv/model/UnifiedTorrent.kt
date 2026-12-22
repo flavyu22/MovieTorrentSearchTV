@@ -129,7 +129,10 @@ data class UnifiedTorrent(
         private val HD_QUALITY_PATTERN = Regex("""\b(720P|HD)\b""")
         private val SD_QUALITY_PATTERN = Regex("""\b(480P|576P|SD|DVD)\b""")
         private val EFFICIENT_CODEC_PATTERN = Regex("""\b(X265|H265|HEVC|AV1)\b""")
-        private val HDR_QUALITY_PATTERN = Regex("""\b(HDR10\+?|DOLBY[ ._-]?VISION|DV)\b""")
+        // Plain "HDR" must match too: extractQuality() emits exactly that suffix
+        // ("2160p x265 HDR"), so with only HDR10/DV listed the HDR bonus never applied to
+        // any label the scrapers actually produce.
+        private val HDR_QUALITY_PATTERN = Regex("""\b(HDR(?:10\+?)?|DOLBY[ ._-]?VISION|DV)\b""")
 
         /**
          * Quality labels repeat heavily across a result set (the same handful of

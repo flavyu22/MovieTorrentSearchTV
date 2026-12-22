@@ -26,6 +26,17 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="magnet" />
         </intent>
+        <!-- Whether this device has a real file picker for backups. -->
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="application/json" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="application/json" />
+        </intent>
     </queries>
 
     <application
@@ -79,6 +90,14 @@
                 <data android:scheme="magnet" />
             </intent-filter>
         </activity>
+
+        <!-- No affinity: closing the app must not close the activity that waits for the player. -->
+        <activity
+            android:name=".playback.PlayerRelayActivity"
+            android:exported="false"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+            android:theme="@style/Theme.PlayerRelay" />
 
     </application>
 

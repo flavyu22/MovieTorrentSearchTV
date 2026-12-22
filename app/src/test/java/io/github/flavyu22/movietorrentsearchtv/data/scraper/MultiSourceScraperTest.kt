@@ -27,7 +27,7 @@ class MultiSourceScraperTest {
         val names = scraper.scrapers.map { it.source.name }
 
         val expected = buildList {
-            addAll(listOf("YTS", "EZTV", "TPB", "Solid", "TorrentsCSV"))
+            addAll(listOf("YTS", "EZTV", "TPB", "Solid", "TorrentsCSV", "TheRARBG"))
             if (RutrackerScraper(OkHttpClient(), BuildConfig.RUTRACKER_API_KEY).isConfigured) {
                 add("Rutracker")
             }
@@ -56,12 +56,13 @@ class MultiSourceScraperTest {
     @Test
     fun trimmedSetStaysWithinTheLatencyBudget() {
         val scraper = MultiSourceScraper(OkHttpClient())
-        // Four per category plus the optional keyed tracker. This is the guardrail that
+        // This is the guardrail that
         // catches an accidental re-add of a dropped provider.
         val movies = scraper.eligibleScrapersCount(TorrentSource.Category.MOVIES)
         val series = scraper.eligibleScrapersCount(TorrentSource.Category.TV_SHOWS)
-        assertTrue("movie providers=$movies", movies <= 5)
-        assertTrue("series providers=$series", series <= 5)
+        // Five per category plus the optional keyed tracker.
+        assertTrue("movie providers=$movies", movies <= 6)
+        assertTrue("series providers=$series", series <= 6)
     }
 
     @Test

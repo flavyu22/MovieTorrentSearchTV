@@ -3,6 +3,7 @@ package io.github.flavyu22.movietorrentsearchtv.viewmodel
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
 import android.util.Log
 import android.util.LruCache
 import androidx.core.content.edit
@@ -11,17 +12,27 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import io.github.flavyu22.movietorrentsearchtv.api.RetrofitClient
 import io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts
+import io.github.flavyu22.movietorrentsearchtv.data.library.LibraryBackupCodec
+import io.github.flavyu22.movietorrentsearchtv.data.library.LibraryBackupFiles
+import io.github.flavyu22.movietorrentsearchtv.data.library.LibraryRepository
+import io.github.flavyu22.movietorrentsearchtv.data.library.PlaybackProgress
+import io.github.flavyu22.movietorrentsearchtv.data.scraper.ytsMirrorPool
 import io.github.flavyu22.movietorrentsearchtv.model.Movie
 import io.github.flavyu22.movietorrentsearchtv.model.TmdbSeries
+import io.github.flavyu22.movietorrentsearchtv.model.TmdbSeriesResponse
 import io.github.flavyu22.movietorrentsearchtv.model.Torrent
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverEndpoint
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverRepository
+import io.github.flavyu22.movietorrentsearchtv.util.CatalogueMerger
+import io.github.flavyu22.movietorrentsearchtv.util.CatalogueSanitizer
+import io.github.flavyu22.movietorrentsearchtv.util.CatalogueSearchRanking
+import io.github.flavyu22.movietorrentsearchtv.util.MovieIds
 import io.github.flavyu22.movietorrentsearchtv.util.RemoteUrlPolicy
 import io.github.flavyu22.movietorrentsearchtv.util.SeriesCatalogBuilder
 import io.github.flavyu22.movietorrentsearchtv.util.TmdbLocale
-import com.google.gson.Gson
+import io.github.flavyu22.movietorrentsearchtv.util.awaitBothWithEarlyResult
+import io.github.flavyu22.movietorrentsearchtv.api.AppGson
 import com.google.gson.reflect.TypeToken
-import com.google.gson.annotations.SerializedName
 import io.github.flavyu22.movietorrentsearchtv.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -31,11 +42,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,7 +57,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
@@ -79,11 +92,6 @@ class MovieViewModel(
         val catalogueIssue: CatalogueIssue? = null,
     )
 
-    private data class HistoryEnvelope(
-        @SerializedName("version") val version: Int = HISTORY_FORMAT_VERSION,
-        @SerializedName("movies") val movies: List<Movie> = emptyList(),
-    )
-
     private sealed interface SourceFetch<out T> {
         data class Success<T>(val value: T) : SourceFetch<T>
         data class Failure(val cause: Exception) : SourceFetch<Nothing>
@@ -94,35 +102,26 @@ class MovieViewModel(
         val issue: CatalogueIssue? = null,
     )
 
-    private val gson = Gson()
+    private val gson = AppGson.instance
     private val settingsPrefs = application.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
     private val appPrefs = application.getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
-    private val historyPrefs = application.getSharedPreferences(HISTORY_PREFS, Context.MODE_PRIVATE)
-    private val favoritesPrefs = application.getSharedPreferences(FAVORITES_PREFS, Context.MODE_PRIVATE)
+    private val library = LibraryRepository.get(application)
     private val selectionPrefs = application.getSharedPreferences(SELECTION_PREFS, Context.MODE_PRIVATE)
     private val searchHistoryPrefs = application.getSharedPreferences(SEARCH_HISTORY_PREFS, Context.MODE_PRIVATE)
     private val apiService by lazy { RetrofitClient.getInstance(application) }
     private val apiCache = LruCache<String, List<Movie>>(API_CACHE_ENTRIES)
     private val searchGeneration = AtomicLong(0L)
-    private val historyGeneration = AtomicLong(0L)
-    private val favoritesGeneration = AtomicLong(0L)
     private val selectionGeneration = AtomicLong(0L)
     private val searchHistoryGeneration = AtomicLong(0L)
-    private val historyWriteMutex = Mutex()
-    private val favoritesWriteMutex = Mutex()
     private val selectionWriteMutex = Mutex()
     private val searchHistoryWriteMutex = Mutex()
 
-    private val tmdbApiKey get() = appPrefs.getString("tmdb_api_key", BuildConfig.TMDB_API_KEY).orEmpty()
+    // A blank stored value means "no user key": fall back to the built-in one instead of
+    // letting an emptied settings field disable TMDB.
+    private val tmdbApiKey get() = appPrefs.getString("tmdb_api_key", null)
+        ?.takeIf(String::isNotBlank)
+        ?: BuildConfig.TMDB_API_KEY
     private val tmdbConfigured get() = tmdbApiKey.isNotBlank()
-
-    /**
-     * Last YTS mirror that answered a catalogue request successfully. See
-     * [raceYtsMirrors]. Written from the search coroutine and read on the next search,
-     * so a plain @Volatile reference is sufficient.
-     */
-    @Volatile
-    private var preferredYtsMirror: String? = null
 
     private val torrserverRepository = TorrserverRepository(application)
     private var searchJob: Job? = null
@@ -174,10 +173,12 @@ class MovieViewModel(
     )
     val torrserverAddress = _torrserverAddress.asStateFlow()
 
-    private val _movieHistory = MutableStateFlow<List<Movie>>(emptyList())
-    private val _favoriteMovies = MutableStateFlow<List<Movie>>(emptyList())
-    private val _favoriteMovieIds = MutableStateFlow<Set<Long>>(emptySet())
-    val favoriteMovieIds: StateFlow<Set<Long>> = _favoriteMovieIds.asStateFlow()
+    // Null until the database has been read.
+    private val _movieHistory = MutableStateFlow<List<Movie>?>(null)
+    private val _favoriteMovies = MutableStateFlow<List<Movie>?>(null)
+    val favoriteMovieIds: StateFlow<Set<Long>> = _favoriteMovies
+        .map { movies -> movies.orEmpty().mapTo(linkedSetOf(), Movie::id) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
     private val _selectedMovie = MutableStateFlow(loadSelectedMovieFromPrefs())
     private val _searchHistory = MutableStateFlow(loadSearchHistoryFromPrefs())
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
@@ -195,24 +196,16 @@ class MovieViewModel(
         // Older versions stored an entire remote Movie graph in the saved-state Bundle.
         // Drop that migration key to avoid TransactionTooLarge during process state save.
         savedStateHandle.remove<String>(KEY_SELECTED_MOVIE)
-        // Local collections can be sizeable; parse them away from first composition.
-        viewModelScope.launch(Dispatchers.IO) {
-            val restoredHistory = loadHistoryFromPrefs()
-            val restoredFavorites = loadFavoritesFromPrefs()
-            withContext(Dispatchers.Main.immediate) {
-                if (historyGeneration.get() == 0L) _movieHistory.value = restoredHistory
-                if (favoritesGeneration.get() == 0L) {
-                    _favoriteMovies.value = restoredFavorites
-                    _favoriteMovieIds.value = restoredFavorites.mapTo(linkedSetOf(), Movie::id)
-                }
-                when {
-                    _uiState.value.isFavoritesMode -> updateState {
-                        copy(movies = _favoriteMovies.value, isEmptyResult = _favoriteMovies.value.isEmpty())
-                    }
-                    _uiState.value.isHistoryMode -> updateState {
-                        copy(movies = _movieHistory.value, isEmptyResult = _movieHistory.value.isEmpty())
-                    }
-                }
+        viewModelScope.launch {
+            library.history.collect { movies ->
+                _movieHistory.value = movies
+                if (isHistoryMode) showLocalMovies(movies)
+            }
+        }
+        viewModelScope.launch {
+            library.myList.collect { movies ->
+                _favoriteMovies.value = movies
+                if (isFavoritesMode) showLocalMovies(movies)
             }
         }
         tryAutoDiscoverTorrserver()
@@ -317,17 +310,7 @@ class MovieViewModel(
         searchJob?.cancel()
 
         if (state.isHistoryMode || state.isFavoritesMode) {
-            val localMovies = if (state.isFavoritesMode) _favoriteMovies.value else _movieHistory.value
-            updateState {
-                copy(
-                    movies = localMovies,
-                    isLoading = false,
-                    isEmptyResult = localMovies.isEmpty(),
-                    error = false,
-                    errorMessage = null,
-                    catalogueIssue = null,
-                )
-            }
+            showLocalMovies(if (state.isFavoritesMode) _favoriteMovies.value else _movieHistory.value)
             return
         }
 
@@ -361,7 +344,13 @@ class MovieViewModel(
         }
         searchJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val page = if (state.isSeriesMode) fetchSeries(state) else fetchMovies(state)
+                val page = if (state.isSeriesMode) {
+                    fetchSeries(state)
+                } else {
+                    fetchMovies(state) { early ->
+                        updateIfCurrent(generation) { copy(movies = early, isLoading = false) }
+                    }
+                }
                 ensureCurrent(generation)
                 if (page.issue == null) apiCache.put(cacheKey, page.movies)
                 updateIfCurrent(generation) {
@@ -433,6 +422,16 @@ class MovieViewModel(
             )
         }
         val startPage = (state.currentPage - 1) * TMDB_PAGES_PER_APP_PAGE + 1
+        val english = async {
+            fetchEnglishSearchPage(state) { query, year ->
+                apiService.searchTmdbSeries(
+                    apiKey = tmdbApiKey,
+                    query = query,
+                    year = year,
+                    language = ENGLISH_TMDB_LANGUAGE,
+                )
+            }
+        }
         val outcomes = (0 until TMDB_PAGES_PER_APP_PAGE).map { offset ->
             async {
                 captureSource {
@@ -463,13 +462,11 @@ class MovieViewModel(
                         .asSequence()
                         .take(MAX_CATALOGUE_RESPONSE_ITEMS)
                         .filter { Mapper.matchesTmdbFilters(it, state, true) }
-                        .mapNotNull { sanitizeCatalogueMovie(Mapper.mapTmdbToMovie(it, true)) }
                         .toList()
                 }
             }
         }.awaitAll()
-        val movies = successfulValuesOrThrow(outcomes)
-            .flatten()
+        val movies = rankedTmdbMovies(successfulValuesOrThrow(outcomes).flatten(), state, true, english.await())
             .distinctBy(Movie::id)
             .take(PAGE_SIZE)
         CataloguePage(
@@ -480,8 +477,21 @@ class MovieViewModel(
         )
     }
 
-    private suspend fun fetchMovies(state: MovieUiState): CataloguePage = coroutineScope {
-        val ytsDeferred = async { captureSource { fetchYtsMovies(state) } }
+    /**
+     * Loads YTS and TMDB together. When one is much slower, [onEarly] receives the other's
+     * films, and the late ones are then added without moving what is already on screen.
+     */
+    private suspend fun fetchMovies(
+        state: MovieUiState,
+        onEarly: (List<Movie>) -> Unit,
+    ): CataloguePage = coroutineScope {
+        val searching = state.searchQuery.isNotBlank()
+        val ytsDeferred = async {
+            captureSource {
+                val found = fetchYtsMovies(state)
+                if (searching) CatalogueSearchRanking.rankByTitle(found, state.searchQuery) else found
+            }
+        }
         val tmdbDeferred = if (state.selectedQuality != "All") {
             null
         } else async {
@@ -490,6 +500,26 @@ class MovieViewModel(
                     ?: throw IOException("TMDB catalogue request timed out")
             }
             else SourceFetch.Failure(TmdbNotConfiguredException())
+        }
+        var shown: List<Movie>? = null
+        var tmdbShown = false
+        if (tmdbDeferred != null) {
+            awaitBothWithEarlyResult(
+                first = tmdbDeferred,
+                second = ytsDeferred,
+                graceAfterFirstMs = CATALOGUE_GRACE_MS,
+                // YTS cannot tell a famous film from an obscure one, so a search gives TMDB,
+                // which decides the order, more time.
+                graceAfterSecondMs = if (searching) SEARCH_TMDB_GRACE_MS else CATALOGUE_GRACE_MS,
+            ) { outcome, isTmdb ->
+                val early = (outcome as? SourceFetch.Success)?.value.orEmpty()
+                if (early.isNotEmpty()) {
+                    tmdbShown = isTmdb
+                    shown = CatalogueMerger.merge(early, emptyList())
+                        .take(PAGE_SIZE)
+                        .also(onEarly)
+                }
+            }
         }
         val ytsOutcome = ytsDeferred.await()
         val tmdbOutcome = tmdbDeferred?.await()
@@ -501,10 +531,12 @@ class MovieViewModel(
 
         val yts = (ytsOutcome as? SourceFetch.Success)?.value.orEmpty()
         val tmdb = (tmdbOutcome as? SourceFetch.Success)?.value.orEmpty()
-        val movies = if (state.searchQuery.isBlank()) {
-            mergeCatalogues(yts, tmdb)
-        } else {
-            mergeCatalogues(tmdb, yts)
+        val alreadyShown = shown
+        val movies = when {
+            alreadyShown != null ->
+                CatalogueMerger.extend(alreadyShown, if (tmdbShown) yts else tmdb)
+            searching -> CatalogueMerger.merge(tmdb, yts).take(PAGE_SIZE)
+            else -> CatalogueMerger.merge(yts, tmdb).take(PAGE_SIZE)
         }
         val issue = when {
             tmdbOutcome is SourceFetch.Failure &&
@@ -514,83 +546,13 @@ class MovieViewModel(
                 CatalogueIssue.PARTIAL_RESULTS
             else -> null
         }
-        CataloguePage(movies = movies.take(PAGE_SIZE), issue = issue)
+        CataloguePage(movies = movies, issue = issue)
     }
 
     private suspend fun fetchYtsMovies(state: MovieUiState): List<Movie> =
         withTimeoutOrNull(YTS_TOTAL_TIMEOUT_MS) {
-            raceYtsMirrors(state)
+            ytsMirrorPool.fetch { domain -> fetchYtsFromMirror(domain, state) }
         } ?: throw IOException("YTS catalogue request timed out")
-
-    /**
-     * Queries every YTS mirror in parallel and returns the first successful
-     * response. The previous sequential failover waited up to
-     * YTS_MIRROR_TIMEOUT_MS on each dead mirror before ever reaching a healthy
-     * one (up to three timeouts in a row); racing the mirrors bounds the wait
-     * to the slowest live mirror instead of the sum of all timeouts.
-     *
-     * The mirror that last answered successfully is preferred and tried on its own
-     * first. Catalogue loads repeat the same request shape over and over, so after
-     * the first page the healthy mirror is already known: fanning out to all five
-     * mirrors on every single load spent four extra connections and four extra
-     * responses per page for no benefit. If the preferred mirror fails, the full
-     * race below still runs, so resilience is unchanged.
-     */
-    private suspend fun raceYtsMirrors(state: MovieUiState): List<Movie> {
-        preferredYtsMirror?.let { domain ->
-            try {
-                return fetchYtsFromMirror(domain, state)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // The remembered mirror went away (or is rate limiting). Forget it so the
-                // next search re-probes, and fall through to the full parallel race.
-                if (preferredYtsMirror == domain) preferredYtsMirror = null
-            }
-        }
-
-        return coroutineScope {
-            // Populated only after every deferred below has settled, so a plain
-            // list is sufficient (no concurrent writes remain in flight).
-            val failures = mutableListOf<Exception>()
-            val deferreds = YTS_DOMAINS.map { domain ->
-                async {
-                    try {
-                        fetchYtsFromMirror(domain, state)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        failures.add(failure)
-                        null
-                    }
-                }
-            }
-            try {
-                val pending = deferreds.toMutableList()
-                while (pending.isNotEmpty()) {
-                    val winner = select {
-                        pending.forEach { deferred ->
-                            deferred.onAwait { deferred to it }
-                        }
-                    }
-                    pending.remove(winner.first)
-                    winner.second?.let { movies ->
-                        // Remember which mirror answered so the next catalogue load can
-                        // query it directly instead of racing all of them again.
-                        preferredYtsMirror = YTS_DOMAINS[deferreds.indexOf(winner.first)]
-                        return@coroutineScope movies
-                    }
-                }
-                // Every mirror failed — surface the most recent real failure so the
-                // error message stays as informative as the sequential implementation.
-                throw failures.lastOrNull() ?: SearchUnavailableException()
-            } finally {
-                // Cancel the losing mirrors immediately; coroutineScope would
-                // otherwise wait for every remaining request to finish.
-                deferreds.forEach { it.cancel() }
-            }
-        }
-    }
 
     private suspend fun fetchYtsFromMirror(
         domain: String,
@@ -623,13 +585,23 @@ class MovieViewModel(
         return response.data?.movies.orEmpty()
             .asSequence()
             .take(MAX_CATALOGUE_RESPONSE_ITEMS)
-            .mapNotNull { sanitizeCatalogueMovie(it, requirePositiveId = true) }
+            .mapNotNull { CatalogueSanitizer.movie(it, requirePositiveId = true) }
             .filter { Mapper.matchesYtsFilters(it, state) }
             .toList()
     }
 
     private suspend fun fetchTmdbMovies(state: MovieUiState): List<Movie> = coroutineScope {
         val startPage = (state.currentPage - 1) * TMDB_PAGES_PER_APP_PAGE + 1
+        val english = async {
+            fetchEnglishSearchPage(state) { query, year ->
+                apiService.searchTmdbMovies(
+                    apiKey = tmdbApiKey,
+                    query = query,
+                    year = year,
+                    language = ENGLISH_TMDB_LANGUAGE,
+                )
+            }
+        }
         val outcomes = (0 until TMDB_PAGES_PER_APP_PAGE).map { offset ->
             async {
                 captureSource {
@@ -660,116 +632,166 @@ class MovieViewModel(
                         .asSequence()
                         .take(MAX_CATALOGUE_RESPONSE_ITEMS)
                         .filter { Mapper.matchesTmdbFilters(it, state, false) }
-                        .mapNotNull { sanitizeCatalogueMovie(Mapper.mapTmdbToMovie(it, false)) }
                         .toList()
                 }
             }
         }.awaitAll()
-        successfulValuesOrThrow(outcomes).flatten()
+        rankedTmdbMovies(successfulValuesOrThrow(outcomes).flatten(), state, false, english.await())
+    }
+
+    /**
+     * First page of the same text search in English, only for other app languages. Best effort:
+     * a failure or timeout leaves the localized results as they are.
+     */
+    private suspend fun fetchEnglishSearchPage(
+        state: MovieUiState,
+        request: suspend (query: String, year: String?) -> TmdbSeriesResponse,
+    ): List<TmdbSeries> {
+        val query = state.searchQuery.trim()
+        if (query.isEmpty() || state.currentPage != 1 || tmdbLanguage() == ENGLISH_TMDB_LANGUAGE) {
+            return emptyList()
+        }
+        val outcome = captureSource {
+            withTimeoutOrNull(ENGLISH_SEARCH_TIMEOUT_MS) {
+                request(query, selectedYear(state)).results
+            }
+        }
+        return (outcome as? SourceFetch.Success)?.value.orEmpty()
+            .take(MAX_CATALOGUE_RESPONSE_ITEMS)
+    }
+
+    /** Text searches are re-ranked; browsing keeps TMDB's own popularity order. */
+    private fun rankedTmdbMovies(
+        results: List<TmdbSeries>,
+        state: MovieUiState,
+        isSeries: Boolean,
+        english: List<TmdbSeries>,
+    ): List<Movie> {
+        val query = state.searchQuery.trim()
+        val ordered = if (query.isEmpty()) {
+            results
+        } else {
+            CatalogueSearchRanking.rankTmdb(
+                results,
+                query,
+                english.filter { Mapper.matchesTmdbFilters(it, state, isSeries) },
+            )
+        }
+        val englishTitles = english.associate { it.id to it.name }
+        return ordered.mapNotNull {
+            CatalogueSanitizer.movie(
+                Mapper.mapTmdbToMovie(it, isSeries)
+                    .copy(englishTitle = CatalogueSanitizer.text(englishTitles[it.id], CatalogueSanitizer.MAX_TITLE_CHARS)),
+            )
+        }
     }
 
     fun loadHistoryMovies() {
         searchGeneration.incrementAndGet()
         searchJob?.cancel()
-        updateState {
-            copy(
-                isHistoryMode = true,
-                isFavoritesMode = false,
-                movies = _movieHistory.value,
-                isLoading = false,
-                isEmptyResult = _movieHistory.value.isEmpty(),
-                error = false,
-                errorMessage = null,
-                catalogueIssue = null,
-            )
-        }
+        updateState { copy(isHistoryMode = true, isFavoritesMode = false) }
+        showLocalMovies(_movieHistory.value)
     }
 
     fun loadFavoritesMovies() {
         searchGeneration.incrementAndGet()
         searchJob?.cancel()
-        updateState {
-            copy(
-                isHistoryMode = false,
-                isFavoritesMode = true,
-                movies = _favoriteMovies.value,
-                isLoading = false,
-                isEmptyResult = _favoriteMovies.value.isEmpty(),
-                error = false,
-                errorMessage = null,
-                catalogueIssue = null,
-            )
-        }
+        updateState { copy(isHistoryMode = false, isFavoritesMode = true) }
+        showLocalMovies(_favoriteMovies.value)
+    }
+
+    /** Shows My List or the history; null while the database is still being read. */
+    private fun showLocalMovies(movies: List<Movie>?) = updateState {
+        copy(
+            movies = movies.orEmpty(),
+            isLoading = movies == null,
+            isEmptyResult = movies?.isEmpty() == true,
+            error = false,
+            errorMessage = null,
+            catalogueIssue = null,
+        )
     }
 
     fun toggleFavorite(movie: Movie) {
-        val favorite = sanitizeCatalogueMovie(movie)?.copy(torrents = null) ?: return
-        val next = synchronized(_favoriteMovies) {
-            val current = _favoriteMovies.value
-            val updated = if (current.any { it.id == favorite.id }) {
-                current.filterNot { it.id == favorite.id }
-            } else {
-                (listOf(favorite) + current.filterNot {
-                    it.id == favorite.id ||
-                        (it.title == favorite.title && it.year == favorite.year)
-                }).take(MAX_FAVORITE_ITEMS)
-            }
-            _favoriteMovies.value = updated
-            _favoriteMovieIds.value = updated.mapTo(linkedSetOf(), Movie::id)
-            updated
-        }
-        if (_uiState.value.isFavoritesMode) {
-            updateState { copy(movies = next, isEmptyResult = next.isEmpty()) }
-        }
-        persistFavorites(next)
+        library.toggleMyList(CatalogueSanitizer.movie(movie)?.copy(torrents = null) ?: return)
     }
 
-    fun clearFavorites() {
-        _favoriteMovies.value = emptyList()
-        _favoriteMovieIds.value = emptySet()
-        if (_uiState.value.isFavoritesMode) {
-            updateState { copy(movies = emptyList(), isEmptyResult = true) }
-        }
-        val generation = favoritesGeneration.incrementAndGet()
-        viewModelScope.launch(Dispatchers.IO) {
-            favoritesWriteMutex.withLock {
-                if (generation == favoritesGeneration.get()) {
-                    favoritesPrefs.edit {
-                        remove(FAVORITES_JSON)
-                        commit()
-                    }
-                }
-            }
-        }
-    }
+    fun clearFavorites() = library.clearMyList()
 
     fun addToHistory(movie: Movie) {
-        val historyMovie = sanitizeCatalogueMovie(movie)?.copy(torrents = null) ?: return
-        val next = synchronized(_movieHistory) {
-            (listOf(historyMovie) + _movieHistory.value.filterNot {
-                it.id == historyMovie.id ||
-                    (it.title == historyMovie.title && it.year == historyMovie.year)
-            }).take(MAX_HISTORY_ITEMS).also { _movieHistory.value = it }
-        }
-        if (_uiState.value.isHistoryMode) updateState { copy(movies = next, isEmptyResult = false) }
-        persistHistory(next)
+        library.addToHistory(CatalogueSanitizer.movie(movie)?.copy(torrents = null) ?: return)
     }
 
-    fun clearHistory() {
-        _movieHistory.value = emptyList()
-        if (_uiState.value.isHistoryMode) updateState { copy(movies = emptyList(), isEmptyResult = true) }
-        val generation = historyGeneration.incrementAndGet()
-        viewModelScope.launch(Dispatchers.IO) {
-            historyWriteMutex.withLock {
-                if (generation == historyGeneration.get()) {
-                    // commit() is deliberate: this runs under a write mutex, and an in-flight
-                    // apply() could be lost if the process dies before it flushes, taking the
-                    // user's history with it.
-                    historyPrefs.edit {
-                        remove(HISTORY_JSON)
-                        commit()
-                    }
+    fun clearHistory() = library.clearHistory()
+
+    fun playbackProgress(contentId: Long): Flow<List<PlaybackProgress>> = library.progress(contentId)
+
+    fun recordPlaybackStart(started: PlaybackProgress, startMs: Long) =
+        library.recordStart(started, startMs)
+
+    sealed interface BackupResult {
+        data object Saved : BackupResult
+        data class SavedInApp(val path: String) : BackupResult
+        data object Restored : BackupResult
+        data class NotFound(val folder: String) : BackupResult
+        data object Invalid : BackupResult
+        data object Failed : BackupResult
+    }
+
+    private val backupFiles = LibraryBackupFiles(application)
+    private val _backupResult = MutableStateFlow<BackupResult?>(null)
+    val backupResult: StateFlow<BackupResult?> = _backupResult.asStateFlow()
+
+    fun clearBackupResult() {
+        _backupResult.value = null
+    }
+
+    fun suggestedBackupName(): String = backupFiles.suggestedName()
+
+    /** Saves to [uri], or to the app's own folder when the device has no file picker. */
+    fun exportBackup(uri: Uri?) = runBackup {
+        val content = LibraryBackupCodec.encode(
+            library.snapshot(_searchHistory.value),
+            System.currentTimeMillis(),
+        )
+        if (uri != null) {
+            backupFiles.write(uri, content)
+            BackupResult.Saved
+        } else {
+            BackupResult.SavedInApp(backupFiles.writeToFolder(content).path)
+        }
+    }
+
+    fun importBackup(uri: Uri?) = runBackup {
+        val content = if (uri != null) backupFiles.read(uri) else backupFiles.readFromFolder()
+        if (content == null) {
+            BackupResult.NotFound(backupFiles.folder?.path.orEmpty())
+        } else {
+            val snapshot = LibraryBackupCodec.decode(content, System.currentTimeMillis())
+            if (snapshot == null) {
+                BackupResult.Invalid
+            } else {
+                library.restore(snapshot)
+                withContext(Dispatchers.Main) {
+                    val searches = cleanSearches(_searchHistory.value + snapshot.searches)
+                    _searchHistory.value = searches
+                    persistSearchHistory(searches)
                 }
+                BackupResult.Restored
+            }
+        }
+    }
+
+    private fun runBackup(block: suspend () -> BackupResult) {
+        _backupResult.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            _backupResult.value = try {
+                block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.e(TAG, "The backup failed", failure)
+                BackupResult.Failed
             }
         }
     }
@@ -781,9 +803,8 @@ class MovieViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             searchHistoryWriteMutex.withLock {
                 if (generation == searchHistoryGeneration.get()) {
-                    searchHistoryPrefs.edit {
+                    searchHistoryPrefs.edit(commit = true) {
                         remove(SEARCH_HISTORY_JSON)
-                        commit()
                     }
                 }
             }
@@ -809,13 +830,15 @@ class MovieViewModel(
     private fun persistSearchHistory(queries: List<String>) {
         val generation = searchHistoryGeneration.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
+            // A newer write already superseded this one: skip the JSON serialization
+            // entirely instead of building a string the generation check would discard.
+            if (generation != searchHistoryGeneration.get()) return@launch
             val json = gson.toJson(queries)
             if (json.length > MAX_SEARCH_HISTORY_JSON_CHARS) return@launch
             searchHistoryWriteMutex.withLock {
                 if (generation == searchHistoryGeneration.get()) {
-                    searchHistoryPrefs.edit {
+                    searchHistoryPrefs.edit(commit = true) {
                         putString(SEARCH_HISTORY_JSON, json)
-                        commit()
                     }
                 }
             }
@@ -826,29 +849,33 @@ class MovieViewModel(
         val json = searchHistoryPrefs.getString(SEARCH_HISTORY_JSON, null)
             ?.takeIf { it.isNotBlank() && it.length <= MAX_SEARCH_HISTORY_JSON_CHARS }
             ?: return emptyList()
-        return runCatching {
-            val type = object : TypeToken<List<String?>>() {}.type
-            gson.fromJson<List<String?>>(json, type).orEmpty()
-        }.getOrDefault(emptyList())
-            .asSequence()
+        return cleanSearches(
+            runCatching {
+                val type = object : TypeToken<List<String?>>() {}.type
+                gson.fromJson<List<String?>>(json, type).orEmpty()
+            }.getOrDefault(emptyList()),
+        )
+    }
+
+    private fun cleanSearches(searches: List<String?>): List<String> =
+        searches.asSequence()
             .filterNotNull()
             .map { it.trim().replace(WHITESPACE_PATTERN, " ").take(MAX_SEARCH_QUERY_CHARS) }
             .filter { it.length >= 2 }
             .distinctBy { it.lowercase(Locale.ROOT) }
             .take(MAX_SEARCH_HISTORY_ITEMS)
             .toList()
-    }
 
     fun selectMovie(movie: Movie) {
-        val selected = sanitizeCatalogueMovie(movie) ?: return
+        val selected = CatalogueSanitizer.movie(movie) ?: return
         _selectedMovie.value = selected
         persistSelectedMovie(selected.copy(torrents = null))
     }
 
     fun findMovie(movieId: Long): Movie? = _selectedMovie.value?.takeIf { it.id == movieId }
         ?: _uiState.value.movies.firstOrNull { it.id == movieId }
-        ?: _movieHistory.value.firstOrNull { it.id == movieId }
-        ?: _favoriteMovies.value.firstOrNull { it.id == movieId }
+        ?: _movieHistory.value?.firstOrNull { it.id == movieId }
+        ?: _favoriteMovies.value?.firstOrNull { it.id == movieId }
 
     fun onMovieClicked(id: Long) {
         updateState { copy(lastClickedMovieId = id) }
@@ -944,70 +971,18 @@ class MovieViewModel(
         }
     }
 
-    private fun persistHistory(movies: List<Movie>) {
-        val generation = historyGeneration.incrementAndGet()
-        viewModelScope.launch(Dispatchers.IO) {
-            val json = gson.toJson(HistoryEnvelope(movies = movies))
-            historyWriteMutex.withLock {
-                if (generation == historyGeneration.get()) {
-                    historyPrefs.edit {
-                        putString(HISTORY_JSON, json)
-                        commit()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun loadHistoryFromPrefs(): List<Movie> = loadMovieCollection(
-        historyPrefs.getString(HISTORY_JSON, null),
-        MAX_HISTORY_ITEMS,
-    )
-
-    private fun persistFavorites(movies: List<Movie>) {
-        val generation = favoritesGeneration.incrementAndGet()
-        viewModelScope.launch(Dispatchers.IO) {
-            val json = gson.toJson(HistoryEnvelope(version = FAVORITES_FORMAT_VERSION, movies = movies))
-            favoritesWriteMutex.withLock {
-                if (generation == favoritesGeneration.get()) {
-                    favoritesPrefs.edit {
-                        putString(FAVORITES_JSON, json)
-                        commit()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun loadFavoritesFromPrefs(): List<Movie> = loadMovieCollection(
-        favoritesPrefs.getString(FAVORITES_JSON, null),
-        MAX_FAVORITE_ITEMS,
-    )
-
-    private fun loadMovieCollection(json: String?, maxItems: Int): List<Movie> {
-        val boundedJson = json?.takeIf { it.isNotBlank() } ?: return emptyList()
-        if (boundedJson.length > MAX_HISTORY_JSON_CHARS) return emptyList()
-        return runCatching {
-            gson.fromJson(boundedJson, HistoryEnvelope::class.java)?.movies.orEmpty()
-        }.recoverCatching {
-            val type = object : TypeToken<List<Movie>>() {}.type
-            gson.fromJson<List<Movie>>(boundedJson, type).orEmpty()
-        }.getOrDefault(emptyList())
-            .mapNotNull { sanitizeCatalogueMovie(it)?.copy(torrents = null) }
-            .distinctBy(Movie::id)
-            .take(maxItems)
-    }
-
     private fun persistSelectedMovie(movie: Movie) {
         val generation = selectionGeneration.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
+            // A newer write already superseded this one: skip the JSON serialization
+            // entirely instead of building a string the generation check would discard.
+            if (generation != selectionGeneration.get()) return@launch
             val json = gson.toJson(movie)
             if (json.length > MAX_SELECTED_MOVIE_JSON_CHARS) return@launch
             selectionWriteMutex.withLock {
                 if (generation == selectionGeneration.get()) {
-                    selectionPrefs.edit {
+                    selectionPrefs.edit(commit = true) {
                         putString(SELECTED_MOVIE_JSON, json)
-                        commit()
                     }
                 }
             }
@@ -1020,7 +995,7 @@ class MovieViewModel(
             ?: return null
         return runCatching { gson.fromJson(json, Movie::class.java) }
             .getOrNull()
-            ?.let(::sanitizeCatalogueMovie)
+            ?.let(CatalogueSanitizer::movie)
     }
 
     private suspend fun ensureCurrent(generation: Long) {
@@ -1111,154 +1086,11 @@ class MovieViewModel(
         tmdbConfigured,
     ).joinToString("|")
 
-    private fun mergeCatalogues(primary: List<Movie>, secondary: List<Movie>): List<Movie> {
-        val mergedByKey = (primary + secondary)
-            .groupBy(::catalogueKey)
-            .mapValues { (_, duplicates) -> mergeDuplicateMovies(duplicates) }
-        val primaryKeys = primary.map(::catalogueKey).distinct()
-        val secondaryKeys = secondary.map(::catalogueKey).distinct()
-        val orderedKeys = LinkedHashSet<String>(mergedByKey.size)
-        repeat(maxOf(primaryKeys.size, secondaryKeys.size)) { index ->
-            primaryKeys.getOrNull(index)?.let(orderedKeys::add)
-            secondaryKeys.getOrNull(index)?.let(orderedKeys::add)
-        }
-        return orderedKeys.mapNotNull(mergedByKey::get).distinctBy(Movie::id)
-    }
-
-    private fun catalogueKey(movie: Movie): String {
-        val title = cleanTitle(movie.title ?: movie.originalTitle).lowercase(Locale.ROOT)
-        return if (title.isBlank()) "id:${movie.id}" else "$title:${movie.year ?: 0}"
-    }
-
-    private fun mergeDuplicateMovies(duplicates: List<Movie>): Movie {
-        val torrentEntry = duplicates.firstOrNull { !it.torrents.isNullOrEmpty() }
-        val tmdbEntry = duplicates.firstOrNull { it.tmdbId != null }
-        val base = torrentEntry ?: tmdbEntry ?: duplicates.first()
-        
-        // Prioritizăm TMDB pentru postere (calitate și stabilitate HTTPS garantată).
-        // Folosim sursa torrent ca fallback pentru titlurile care nu sunt pe TMDB.
-        val detailPoster = tmdbEntry?.largePosterPath ?: tmdbEntry?.mediumPosterPath ?: tmdbEntry?.posterPath
-            ?: torrentEntry?.largePosterPath ?: torrentEntry?.mediumPosterPath ?: torrentEntry?.posterPath
-            ?: base.mediumPosterPath
-        // Tierurile rămân separate: înainte toate cele trei câmpuri erau collapse la cel mai mare
-        // URL, ceea ce forța grila să descarce artwork full-size (YTS large_cover_image 800x1200)
-        // pentru un card care decodează doar 300x450. Fallback-ul pe detailPoster păstrează
-        // comportamentul identic pentru sursele fără tier mediu (still-uri EZTV).
-        val gridPoster = tmdbEntry?.mediumPosterPath
-            ?: torrentEntry?.mediumPosterPath
-            ?: detailPoster
-
-        return base.copy(
-            id = torrentEntry?.id ?: base.id,
-            title = base.title ?: tmdbEntry?.title,
-            originalTitle = tmdbEntry?.originalTitle ?: base.originalTitle,
-            localizedTitle = tmdbEntry?.localizedTitle ?: base.localizedTitle,
-            imdbCode = torrentEntry?.imdbCode ?: base.imdbCode,
-            posterPath = gridPoster,
-            mediumPosterPath = gridPoster,
-            largePosterPath = detailPoster,
-            year = base.year ?: tmdbEntry?.year,
-            ytTrailerCode = torrentEntry?.ytTrailerCode ?: base.ytTrailerCode,
-            genres = tmdbEntry?.genres?.takeIf { it.isNotEmpty() } ?: base.genres,
-            rating = tmdbEntry?.rating ?: base.rating,
-            torrents = torrentEntry?.torrents ?: base.torrents,
-            tmdbId = tmdbEntry?.tmdbId ?: base.tmdbId,
-            url = torrentEntry?.url ?: base.url,
-        )
-    }
-
-    private fun sanitizeCatalogueMovie(
-        movie: Movie?,
-        requirePositiveId: Boolean = false,
-    ): Movie? {
-        movie ?: return null
-        if (movie.id == 0L || (requirePositiveId && movie.id < 1L)) return null
-        val title = boundedText(movie.title, MAX_TITLE_CHARS) ?: return null
-        val tmdbId = movie.tmdbId?.takeIf { it > 0L }
-        val torrents = movie.torrents.orEmpty()
-            .asSequence()
-            .take(MAX_TORRENTS_PER_MOVIE)
-            .mapNotNull(::sanitizeCatalogueTorrent)
-            .toList()
-            .takeIf { it.isNotEmpty() }
-
-        return movie.copy(
-            title = title,
-            originalTitle = boundedText(movie.originalTitle, MAX_TITLE_CHARS),
-            localizedTitle = boundedText(movie.localizedTitle, MAX_TITLE_CHARS),
-            imdbCode = movie.imdbCode
-                ?.trim()
-                ?.lowercase(Locale.ROOT)
-                ?.takeIf(IMDB_CODE::matches),
-            posterPath = RemoteUrlPolicy.allowlistedHttps(
-                movie.posterPath,
-                CATALOGUE_IMAGE_HOST_SUFFIXES,
-            ),
-            mediumPosterPath = RemoteUrlPolicy.allowlistedHttps(
-                movie.mediumPosterPath,
-                CATALOGUE_IMAGE_HOST_SUFFIXES,
-            ),
-            largePosterPath = RemoteUrlPolicy.allowlistedHttps(
-                movie.largePosterPath,
-                CATALOGUE_IMAGE_HOST_SUFFIXES,
-            ),
-            year = movie.year?.takeIf { it in MIN_CATALOGUE_YEAR..currentYear() + 2 },
-            ytTrailerCode = RemoteUrlPolicy.youtubeVideoId(movie.ytTrailerCode),
-            genres = movie.genres.orEmpty()
-                .asSequence()
-                .mapNotNull { boundedText(it, MAX_GENRE_CHARS) }
-                .distinct()
-                .take(MAX_GENRES_PER_MOVIE)
-                .toList()
-                .takeIf { it.isNotEmpty() },
-            rating = movie.rating?.takeIf { it.isFinite() }?.coerceIn(0.0, 10.0),
-            torrents = torrents,
-            tmdbId = tmdbId,
-            url = RemoteUrlPolicy.allowlistedHttps(movie.url, YTS_ALLOWED_HOST_SUFFIXES),
-        )
-    }
-
-    private fun sanitizeCatalogueTorrent(torrent: Torrent?): Torrent? {
-        torrent ?: return null
-        val hash = torrent.hash
-            ?.trim()
-            ?.lowercase(Locale.ROOT)
-            ?.takeIf(INFO_HASH::matches)
-            ?: return null
-        return torrent.copy(
-            url = null,
-            hash = hash,
-            quality = boundedText(torrent.quality, MAX_TORRENT_LABEL_CHARS),
-            type = boundedText(torrent.type, MAX_TORRENT_LABEL_CHARS),
-            size = boundedText(torrent.size, MAX_TORRENT_LABEL_CHARS),
-            seeds = torrent.seeds?.coerceIn(0, MAX_SWARM_COUNT),
-            peers = torrent.peers?.coerceIn(0, MAX_SWARM_COUNT),
-            seasonEpisode = boundedText(torrent.seasonEpisode, MAX_TORRENT_LABEL_CHARS),
-        )
-    }
-
-    private fun boundedText(value: String?, maxLength: Int): String? = value
-        ?.asSequence()
-        ?.filterNot(Char::isISOControl)
-        ?.joinToString("")
-        ?.trim()
-        ?.take(maxLength)
-        ?.takeIf(String::isNotBlank)
-
     private fun normalizePage(page: Int): Int = page.coerceIn(1, MAX_CATALOGUE_PAGE)
-
-    private fun currentYear(): Int = Calendar.getInstance().get(Calendar.YEAR)
-
-    private fun cleanTitle(title: String?): String = title.orEmpty()
-        .replace(YEAR_PATTERN, "") // Eliminăm anul
-        .replace(QUALITY_NOISE_PATTERN, "") // Eliminăm calitatea
-        .replace(NON_TITLE_CHARS, " ")
-        .replace(WHITESPACE, " ")
-        .trim()
 
     private object Mapper {
         fun mapTmdbToMovie(tmdb: TmdbSeries, isSeries: Boolean): Movie = Movie(
-            id = -tmdb.id,
+            id = MovieIds.tmdb(tmdb.id, isSeries),
             title = tmdb.name ?: tmdb.originalName,
             originalTitle = tmdb.originalName,
             localizedTitle = tmdb.name ?: tmdb.originalName,
@@ -1360,46 +1192,35 @@ class MovieViewModel(
         const val SETTINGS_PREFS = "settings"
         const val APP_PREFS = "app_prefs"
         const val APP_LANGUAGE = "app_language"
-        const val HISTORY_PREFS = "history_prefs"
-        const val HISTORY_JSON = "history_movies_json"
-        const val HISTORY_FORMAT_VERSION = 1
-        const val FAVORITES_PREFS = "favorites_prefs"
-        const val FAVORITES_JSON = "favorite_movies_json"
-        const val FAVORITES_FORMAT_VERSION = 1
         const val SELECTION_PREFS = "selection_prefs"
         const val SELECTED_MOVIE_JSON = "selected_movie_json"
         const val SEARCH_HISTORY_PREFS = "search_history_prefs"
         const val SEARCH_HISTORY_JSON = "search_history_json"
         const val TORRSERVER_ADDRESS = "torrserver_address"
         const val TORRSERVER_SELECTION_REVISION = "torrserver_selection_revision"
-        const val CACHE_VERSION = "v7"
+        const val CACHE_VERSION = "v9"
         const val API_CACHE_ENTRIES = 100
-        const val PAGE_SIZE = 49
+        const val PAGE_SIZE = 48 // 8 full rows of the 6-column grid; 49 left one poster alone on the last row
         const val MAX_CATALOGUE_PAGE = 500
         private const val UTC_DAY_MILLIS = 24L * 60L * 60L * 1_000L
         const val MAX_CATALOGUE_RESPONSE_ITEMS = 100
         const val MAX_SEARCH_QUERY_CHARS = 200
         const val MAX_FILTER_CHARS = 60
         const val MAX_PENDING_URL_CHARS = 2_048
-        const val MAX_TITLE_CHARS = 300
-        const val MAX_GENRE_CHARS = 60
-        const val MAX_GENRES_PER_MOVIE = 20
-        const val MAX_TORRENTS_PER_MOVIE = 24
-        const val MAX_TORRENT_LABEL_CHARS = 80
-        const val MAX_SWARM_COUNT = 100_000_000
-        const val MIN_CATALOGUE_YEAR = 1870
         const val TMDB_PAGES_PER_APP_PAGE = 2
         const val MIN_MOVIE_VOTE_COUNT = 50
         const val MIN_TV_VOTE_COUNT = 20
-        const val MAX_HISTORY_ITEMS = 100
-        const val MAX_FAVORITE_ITEMS = 200
         const val MAX_SEARCH_HISTORY_ITEMS = 12
         const val MAX_SEARCH_HISTORY_JSON_CHARS = 8_192
-        const val MAX_HISTORY_JSON_CHARS = 1_000_000
         const val MAX_SELECTED_MOVIE_JSON_CHARS = 100_000
         const val RETRY_DELAY_MS = 500L
+        /** How long a ready catalogue waits for the other one before it is shown alone. */
+        const val CATALOGUE_GRACE_MS = 1_200L
+        const val SEARCH_TMDB_GRACE_MS = 5_000L
         const val YTS_TOTAL_TIMEOUT_MS = 30_000L
         const val YTS_MIRROR_TIMEOUT_MS = 7_000L
+        const val ENGLISH_TMDB_LANGUAGE = "en-US"
+        const val ENGLISH_SEARCH_TIMEOUT_MS = 4_000L
         const val TMDB_TOTAL_TIMEOUT_MS = 30_000L
 
         const val KEY_SEARCH_QUERY = "searchQuery"
@@ -1414,22 +1235,7 @@ class MovieViewModel(
         const val KEY_SELECTED_MOVIE = "selectedMovieJson"
         const val KEY_PENDING_URL = "pendingUrl"
 
-        val YTS_DOMAINS = io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts.ytsMirrorBaseUrls
         val WHITESPACE_PATTERN = Regex("\\s+")
-        val YTS_ALLOWED_HOST_SUFFIXES =
-            io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts.ytsHostSuffixes
-        val CATALOGUE_IMAGE_HOST_SUFFIXES =
-            io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts.catalogueImageHostSuffixes
-        val IMDB_CODE = Regex("tt\\d{5,12}", RegexOption.IGNORE_CASE)
-        val INFO_HASH = Regex("(?:[a-f0-9]{40}|[a-z2-7]{32})", RegexOption.IGNORE_CASE)
         val FOUR_DIGIT_YEAR = Regex("(?:19|20)\\d{2}")
-        val NON_TITLE_CHARS = Regex("[^\\p{L}\\p{N}\\s]")
-        val WHITESPACE = Regex("\\s+")
-        // Hoisted out of cleanTitle(): these two patterns are applied to every matched
-        // title during a search, and recompiling them per call dominated that loop.
-        val YEAR_PATTERN = Regex("""(?i)\b(19|20)\d{2}\b""")
-        val QUALITY_NOISE_PATTERN = Regex(
-            """(?i)\b(bluray|brrip|web-dl|webrip|h264|h265|x264|x265|1080p|720p|2160p|4k)\b""",
-        )
     }
 }

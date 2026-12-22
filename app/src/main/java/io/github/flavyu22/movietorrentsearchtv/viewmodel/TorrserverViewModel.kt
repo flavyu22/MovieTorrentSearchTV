@@ -2,11 +2,13 @@ package io.github.flavyu22.movietorrentsearchtv.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.flavyu22.movietorrentsearchtv.model.DiscoveredServer
 import io.github.flavyu22.movietorrentsearchtv.model.TorrserverConfig
+import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverCredentials
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverEndpoint
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverReleaseRepository
 import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverRepository
@@ -40,6 +42,10 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
     private val _manualAddress = MutableStateFlow("")
     val manualAddress: StateFlow<String> = _manualAddress
 
+    /** Login shown in the manual form; stored only by [saveManualAddress]. */
+    private val _manualLogin = MutableStateFlow(TorrserverCredentials.Login())
+    val manualLogin: StateFlow<TorrserverCredentials.Login> = _manualLogin
+
     private val _issue = MutableStateFlow<TorrserverIssue?>(null)
     val issue: StateFlow<TorrserverIssue?> = _issue
 
@@ -52,6 +58,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         MutableStateFlow<ServerUpdateState>(ServerUpdateState.Unknown)
     val serverUpdate: StateFlow<ServerUpdateState> = _serverUpdate
 
+    private var loginEdited = false
     private var scanJob: Job? = null
     private var connectionJob: Job? = null
     private val scanGeneration = AtomicLong(0L)
@@ -63,6 +70,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         NO_SERVER_FOUND,
         SCAN_FAILED,
         SERVER_UNREACHABLE,
+        AUTH_REQUIRED,
     }
 
     sealed interface ConnectionState {
@@ -79,7 +87,24 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         data class CheckFailed(val current: String) : ServerUpdateState
     }
 
+    // MovieViewModel's start-up auto-discovery writes the same preference. Without this
+    // listener a dialog opened before discovery finished kept showing "no server" while
+    // playback was already using the discovered one. Held in a field because
+    // SharedPreferences only keeps weak references to its listeners.
+    private val addressListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == ADDRESS_KEY) {
+            val stored = repository.normalizeAddress(
+                preferences.getString(ADDRESS_KEY, "").orEmpty(),
+            ).orEmpty()
+            if (stored != _config.value.primaryAddress) {
+                _config.value = _config.value.copy(primaryAddress = stored, lastError = null)
+                showInManualForm(stored)
+            }
+        }
+    }
+
     init {
+        preferences.registerOnSharedPreferenceChangeListener(addressListener)
         val saved = preferences.getString(ADDRESS_KEY, "").orEmpty()
         val normalized = repository.normalizeAddress(saved).orEmpty()
         if (saved.isNotBlank() && normalized.isBlank()) {
@@ -92,19 +117,36 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         _config.value = TorrserverConfig(primaryAddress = normalized)
-        _manualAddress.value = normalized
+        showInManualForm(normalized)
         viewModelScope.launch {
             repository.discoveredServers.collect { servers ->
                 _discoveredServers.value = servers
             }
         }
         if (normalized.isBlank()) {
-            scanNetwork()
+            scanNetwork(reuseRecent = true)
         }
     }
 
     fun updateManualAddress(address: String) {
-        _manualAddress.value = address.take(MAX_ADDRESS_LENGTH)
+        val typed = address.take(MAX_ADDRESS_LENGTH)
+        // Unless it was typed here, the login follows the address, not the previous server.
+        if (loginEdited) _manualAddress.value = typed else showInManualForm(typed)
+    }
+
+    fun updateManualLogin(login: TorrserverCredentials.Login) {
+        loginEdited = true
+        _manualLogin.value = TorrserverCredentials.Login(
+            username = login.username.take(MAX_LOGIN_LENGTH),
+            password = login.password.take(MAX_LOGIN_LENGTH),
+        )
+    }
+
+    /** Shows [address] together with the login stored for it, never one of another server. */
+    private fun showInManualForm(address: String) {
+        loginEdited = false
+        _manualAddress.value = address
+        _manualLogin.value = TorrserverCredentials.load(getApplication(), address)
     }
 
     fun savePrimaryAddress(address: String): Boolean {
@@ -129,7 +171,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
                 preferences.getLong(SELECTION_REVISION_KEY, 0L) + 1L,
             )
         }
-        _manualAddress.value = normalized
+        showInManualForm(normalized)
         _config.value = _config.value.copy(primaryAddress = normalized, lastError = null)
         _issue.value = null
         return true
@@ -149,13 +191,13 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
                 preferences.getLong(SELECTION_REVISION_KEY, 0L) + 1L,
             )
         }
-        _manualAddress.value = ""
+        showInManualForm("")
         _config.value = TorrserverConfig()
         _connectionState.value = ConnectionState.Disconnected
         _issue.value = null
     }
 
-    fun scanNetwork() {
+    fun scanNetwork(reuseRecent: Boolean = false) {
         val generation = scanGeneration.incrementAndGet()
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
@@ -163,7 +205,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
             _config.value = _config.value.copy(scanProgress = 0f, lastError = null)
             _issue.value = null
             try {
-                val servers = repository.scanNetwork()
+                val servers = repository.scanNetwork(reuseRecent)
                 if (generation != scanGeneration.get()) return@launch
                 _discoveredServers.value = servers
                 _config.value = if (servers.isEmpty()) {
@@ -192,7 +234,11 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
 
     fun saveManualAddress(address: String): Boolean {
         val normalized = repository.normalizeAddress(address)
-        if (normalized == null || !savePrimaryAddress(normalized)) return false
+        // Stored first: savePrimaryAddress reloads the form from the stored login.
+        if (normalized != null) {
+            TorrserverCredentials.save(getApplication(), normalized, _manualLogin.value)
+        }
+        if (!savePrimaryAddress(address) || normalized == null) return false
         val (host, port) = TorrserverEndpoint.hostAndPort(normalized) ?: return false
         if (_discoveredServers.value.none { it.ip == host && it.port == port }) {
             _discoveredServers.value = _discoveredServers.value + DiscoveredServer(
@@ -203,6 +249,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
                 address = normalized,
             )
         }
+        testConnection(normalized)
         return true
     }
 
@@ -223,7 +270,8 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun testConnection(address: String) {
+    /** Tests with the login stored for [address] unless another [login] is given. */
+    fun testConnection(address: String, login: TorrserverCredentials.Login? = null) {
         val generation = connectionGeneration.incrementAndGet()
         connectionJob?.cancel()
         connectionJob = viewModelScope.launch {
@@ -241,13 +289,20 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
             _issue.value = null
             _connectionState.value = ConnectionState.Disconnected
             val startedAt = System.nanoTime()
-            val status = repository.checkServerStatus(normalized)
+            val status = repository.checkServerStatus(
+                normalized,
+                (login ?: TorrserverCredentials.load(getApplication(), normalized)).authorization(),
+            )
             if (generation != connectionGeneration.get()) return@launch
             if (status == null) {
                 _issue.value = TorrserverIssue.SERVER_UNREACHABLE
                 _config.value = _config.value.copy(lastError = null)
                 _connectionState.value =
                     ConnectionState.Error(normalized, TorrserverIssue.SERVER_UNREACHABLE)
+            } else if (status.authRequired) {
+                _issue.value = TorrserverIssue.AUTH_REQUIRED
+                _connectionState.value =
+                    ConnectionState.Error(normalized, TorrserverIssue.AUTH_REQUIRED)
             } else {
                 val latency = (System.nanoTime() - startedAt) / 1_000_000L
                 _config.value = _config.value.copy(lastError = null)
@@ -291,6 +346,7 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        preferences.unregisterOnSharedPreferenceChangeListener(addressListener)
         scanJob?.cancel()
         connectionJob?.cancel()
         repository.destroy()
@@ -303,5 +359,6 @@ class TorrserverViewModel(application: Application) : AndroidViewModel(applicati
         const val ADDRESS_KEY = "torrserver_address"
         const val SELECTION_REVISION_KEY = "torrserver_selection_revision"
         const val MAX_ADDRESS_LENGTH = 512
+        const val MAX_LOGIN_LENGTH = 256
     }
 }

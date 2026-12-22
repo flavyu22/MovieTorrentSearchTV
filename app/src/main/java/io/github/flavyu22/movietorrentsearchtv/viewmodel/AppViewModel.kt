@@ -77,7 +77,9 @@ class AppViewModel(
     )
     private val _authState = MutableStateFlow<AuthState>(AuthState.Idle)
     private val _tmdbApiKey = MutableStateFlow(
-        appPreferences.getString(TMDB_API_KEY_KEY, BuildConfig.TMDB_API_KEY).orEmpty()
+        appPreferences.getString(TMDB_API_KEY_KEY, null)
+            ?.takeIf(String::isNotBlank)
+            ?: BuildConfig.TMDB_API_KEY,
     )
 
     private val _uiEvents = MutableSharedFlow<UiEvent>()
@@ -88,6 +90,8 @@ class AppViewModel(
     private var lockoutTickerJob: Job? = null
     private var backgroundLockJob: Job? = null
     private var updateCheckJob: Job? = null
+    @Volatile
+    private var declinedUpdateVersionCode = 0
     private val sessionLockPolicy = SessionLockPolicy(SESSION_LOCK_DELAY_MS)
     private var lastAcceptedMagnet: String? = null
     private var lastAcceptedMagnetAtMs = Long.MIN_VALUE
@@ -244,11 +248,23 @@ class AppViewModel(
     fun saveTmdbApiKey(key: String) {
         val trimmed = key.trim()
         if (trimmed.length > 128) return
+        if (trimmed.isEmpty()) {
+            // An emptied field means "use the built-in key again". Persisting the empty
+            // string instead shadowed BuildConfig.TMDB_API_KEY for good, leaving the app
+            // without a TMDB catalogue although a working key shipped with the build.
+            _tmdbApiKey.value = BuildConfig.TMDB_API_KEY
+            appPreferences.edit { remove(TMDB_API_KEY_KEY) }
+            return
+        }
         _tmdbApiKey.value = trimmed
         appPreferences.edit { putString(TMDB_API_KEY_KEY, trimmed) }
     }
 
     fun dismissUpdate() {
+        // Remember which release was declined: the update check re-runs on every return to
+        // the foreground (i.e. after every external playback), and without this the same
+        // prompt came back each time. A newer release, or a cold start, prompts again.
+        (_updateState.value as? UpdateState.Available)?.let { declinedUpdateVersionCode = it.versionCode }
         _updateState.value = UpdateState.Dismissed
     }
 
@@ -411,15 +427,24 @@ class AppViewModel(
             _updateState.value = UpdateState.UpToDate
             return
         }
+        // A background check that cannot complete (offline start, unreachable or malformed
+        // manifest) is not something the user asked for, so it must stay silent: it used to
+        // set UpdateState.Error, which opens the "update failed" dialog, and because the
+        // check repeats on every foreground an offline TV showed that dialog after each
+        // playback. Error is now reserved for a download/install the user actually started;
+        // a failed check falls back to Idle and is simply retried next time.
         val manifestUrl = UpdateManifestUrlPolicy.validate(configuredUrl)
         if (manifestUrl == null) {
-            _updateState.value = UpdateState.Error
+            _updateState.value = UpdateState.Idle
             return
         }
         _updateState.value = UpdateState.Checking
         updateCheckJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val updateInfo = apiService.checkForUpdates(manifestUrl)
+                // Gson bypasses Kotlin null-safety: a manifest that omits a field leaves null
+                // in a non-null property. The resulting NullPointerException lands in the
+                // generic handler below, i.e. it is treated like any other malformed manifest.
                 if (updateInfo.versionCode <= 0 ||
                     updateInfo.versionName.length !in 1..64 ||
                     updateInfo.versionName.any(Char::isISOControl) ||
@@ -427,7 +452,7 @@ class AppViewModel(
                     !SHA256.matches(updateInfo.sha256) ||
                     updateInfo.sizeBytes !in 1..MAX_UPDATE_APK_BYTES
                 ) {
-                    _updateState.value = UpdateState.Error
+                    _updateState.value = UpdateState.Idle
                     return@launch
                 }
                 if (updateInfo.versionCode >
@@ -437,10 +462,15 @@ class AppViewModel(
                         updateInfo.apkUrl,
                         io.github.flavyu22.movietorrentsearchtv.BuildConfig.UPDATE_REPOSITORY,
                     )
-                    _updateState.value = if (safeUrl != null) {
-                        UpdateState.Available(safeUrl, updateInfo.sha256, updateInfo.sizeBytes)
-                    } else {
-                        UpdateState.Error
+                    _updateState.value = when {
+                        safeUrl == null -> UpdateState.Idle
+                        updateInfo.versionCode == declinedUpdateVersionCode -> UpdateState.Dismissed
+                        else -> UpdateState.Available(
+                            safeUrl,
+                            updateInfo.sha256,
+                            updateInfo.sizeBytes,
+                            updateInfo.versionCode,
+                        )
                     }
                 } else {
                     _updateState.value = UpdateState.UpToDate
@@ -448,7 +478,7 @@ class AppViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
-                _updateState.value = UpdateState.Error
+                _updateState.value = UpdateState.Idle
             } finally {
                 updateCheckJob = null
             }
@@ -532,6 +562,7 @@ class AppViewModel(
             val apkUrl: String,
             val sha256: String,
             val sizeBytes: Long,
+            val versionCode: Int = 0,
         ) : UpdateState
         data object Downloading : UpdateState
         data object Error : UpdateState
@@ -554,7 +585,6 @@ class AppViewModel(
         private const val LANGUAGE_KEY = "app_language"
         private const val LEGACY_LOGGED_IN_KEY = "is_logged_in"
         private const val LOGGED_IN_SESSION_KEY = "logged_in_session"
-        private const val LOCK_ON_IDLE_KEY = "pref_session_lock_on_idle"
         private const val DEFAULT_LANGUAGE = "EN"
         private const val TMDB_API_KEY_KEY = "tmdb_api_key"
         private const val EXTERNAL_MAGNET_RATE_LIMIT_MS = 1_500L

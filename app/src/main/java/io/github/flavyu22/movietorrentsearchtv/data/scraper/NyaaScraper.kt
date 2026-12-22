@@ -7,7 +7,6 @@ import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.w3c.dom.Element
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -53,7 +52,7 @@ class NyaaScraper(private val client: OkHttpClient) : TorrentScraper {
             if (!HASH.matches(hash) || title.isBlank()) return@mapNotNull null
             val episode = extractSeasonEpisode(title)
             UnifiedTorrent(infoHash = hash, title = title,
-                magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$hash&dn=${URLEncoder.encode(title, "UTF-8")}"),
+                magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$hash&dn=${encodeMagnetName(title)}"),
                 size = normalizeSize(nyaa("size")), seeds = nyaa("seeders").toIntOrNull()?.coerceAtLeast(0) ?: 0,
                 peers = nyaa("leechers").toIntOrNull()?.coerceAtLeast(0) ?: 0,
                 quality = extractQuality(title), source = source.name,

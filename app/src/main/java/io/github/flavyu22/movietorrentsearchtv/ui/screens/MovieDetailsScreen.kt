@@ -1,5 +1,15 @@
 package io.github.flavyu22.movietorrentsearchtv.ui.screens
 
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.material.icons.filled.Check
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -20,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.border
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.TrendingDown
@@ -35,6 +46,7 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -76,20 +88,36 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 import io.github.flavyu22.movietorrentsearchtv.model.*
+import io.github.flavyu22.movietorrentsearchtv.data.library.PlaybackProgress
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackIntentHelper
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackResult
+import io.github.flavyu22.movietorrentsearchtv.playback.PlayerRelayActivity
+import io.github.flavyu22.movietorrentsearchtv.playback.TorrentVideoFile
 import io.github.flavyu22.movietorrentsearchtv.playback.TorrserverPlaybackManager
+import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverCredentials
+import io.github.flavyu22.movietorrentsearchtv.ui.components.EpisodePickerDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.components.HorizontalSelectionMenu
 import io.github.flavyu22.movietorrentsearchtv.ui.components.NetflixHeaderButton
+import io.github.flavyu22.movietorrentsearchtv.ui.components.PlaybackFailureDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.components.QualityBadge
-import io.github.flavyu22.movietorrentsearchtv.ui.components.TorrserverErrorBanner
+import io.github.flavyu22.movietorrentsearchtv.ui.components.ResumeDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.components.TorrserverProcessingBanner
-import io.github.flavyu22.movietorrentsearchtv.ui.components.preferredPosterUrl
+import io.github.flavyu22.movietorrentsearchtv.ui.components.validatedPosterUrl
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.AlmostBlack
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.Grey
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.SoftBlue
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Outline
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.PeerAmber
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.RatingGold
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.SeedGreen
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Surface1
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Surface2
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.TextPrimary
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AggregatedTorrentViewModel
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.MovieViewModel
+import io.github.flavyu22.movietorrentsearchtv.viewmodel.SeasonFilter
+import io.github.flavyu22.movietorrentsearchtv.viewmodel.SeasonGrouping
+import io.github.flavyu22.movietorrentsearchtv.viewmodel.SeasonListEntry
 import kotlinx.coroutines.Job
 
 // Hero poster decode bounds. The detail pane renders at most 200dp of artwork, so these
@@ -116,6 +144,19 @@ private const val FOCUS_REQUEST_ATTEMPTS = 10
 // MOVIE DETAILS SCREEN - ULTRA-PRO OPTIMIZED VERSION
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Release names often lead with the indexer's own advert ("www.UIndex.org  -  ",
+ * "[BEST-TORRENTY.INFO] "). Strip it for display only; the original title is still what is
+ * matched, sorted and handed to the player.
+ */
+private val SITE_PREFIX = Regex(
+    """^\s*(?:\[[^\]]*\.(?:org|com|net|info|to|me|cc|ws|io|tv|xyz|se|ru|pl)\]|(?:www\.)?[\w-]+\.(?:org|com|net|info|to|me|cc|ws|io|tv|xyz|se|ru|pl)\s*[-–|:])\s*""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun displayReleaseTitle(title: String): String =
+    title.replace(SITE_PREFIX, "").ifBlank { title }
+
 /** Rating rendering shared by the identity panel. */
 private fun formatRating(rating: Double): String =
     String.format(Locale.US, "%.1f", rating)
@@ -139,6 +180,22 @@ private fun formatUploadDay(millis: Long): String? {
     return runCatching { UploadDayFormat.get()!!.format(Date(millis)) }.getOrNull()
 }
 
+private data class PendingPlayback(
+    val link: String,
+    val title: String,
+    /** The episode chosen from the list, when there was one. */
+    val file: TorrentVideoFile?,
+    val startMs: Long?,
+    val result: PlaybackResult,
+)
+
+private data class ResumeOffer(
+    val link: String,
+    val title: String,
+    val file: TorrentVideoFile?,
+    val positionMs: Long,
+)
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun MovieDetailsScreen(
@@ -158,7 +215,12 @@ fun MovieDetailsScreen(
 
     // ── State ────────────────────────────────────────────────────────────────
     var isProcessingTorrserver by remember { mutableStateOf(value = false) }
-    var torrserverError by remember { mutableStateOf<String?>(null) }
+    // A torrent that did not start: its episodes to choose from, or why it failed.
+    var pendingPlayback by remember(movie.id) { mutableStateOf<PendingPlayback?>(null) }
+    var resumeOffer by remember(movie.id) { mutableStateOf<ResumeOffer?>(null) }
+    val progress by remember(viewModel, movie.id) { viewModel.playbackProgress(movie.id) }
+        .collectAsStateWithLifecycle(emptyList())
+    val currentProgress by rememberUpdatedState(progress)
     var playbackJob by remember(movie.id) { mutableStateOf<Job?>(null) }
     var playbackGeneration by remember(movie.id) { mutableIntStateOf(0) }
     val firstFocus = remember(movie.id) { FocusRequester() }
@@ -169,6 +231,10 @@ fun MovieDetailsScreen(
     // Cleared only once `requestFocus()` actually succeeded, so a failed attempt (the row was
     // not composed yet) is retried instead of being consumed.
     var pendingFirstRowFocus by remember(movie.id) { mutableStateOf(value = true) }
+    // Set by the first key press. Until then every result emission re-pins focus to the
+    // first row: sources keep streaming in after the first focus, and re-sorting used to
+    // push the focused row (and the scroll position) into the middle of the list.
+    var userNavigated by remember(movie.id) { mutableStateOf(value = false) }
     var externalActionError by remember(movie.id) { mutableStateOf<String?>(null) }
 
     // ── Multi-source state ────────────────────────────────────────────────────
@@ -197,7 +263,11 @@ fun MovieDetailsScreen(
     val torrserverAddress by viewModel.torrserverAddress.collectAsStateWithLifecycle()
     val torrserverBaseUrl = remember(torrserverAddress) { torrserverAddress.trimEnd('/') }
     val playbackManager = remember(torrserverBaseUrl) {
-        if (torrserverBaseUrl.isNotEmpty()) TorrserverPlaybackManager(torrserverBaseUrl) else null
+        if (torrserverBaseUrl.isEmpty()) null
+        else TorrserverPlaybackManager(
+            baseUrl = torrserverBaseUrl,
+            authorization = TorrserverCredentials.load(context, torrserverBaseUrl).authorization(),
+        )
     }
 
     // ── ImageRequest poster (Ultra-Optimized) ─────────────────────────────────
@@ -222,16 +292,58 @@ fun MovieDetailsScreen(
     val detailPosterHeightPx = remember(detailPosterWidthPx) {
         (detailPosterWidthPx * 3) / 2
     }
-    val posterRequest = remember(
+    // The pane used to request only the large tier. The YTS image host regularly answers
+    // HTTP 522 for `large-cover.jpg` — after ~20 s — while `medium-cover.jpg` of the same
+    // film loads fine, so the poster area stayed empty although the grid had just shown
+    // the film's artwork (measured on a real TV).
+    //
+    // The poster is now drawn in two steps. The base image walks the tiers the grid
+    // already downloaded (medium first, so it is normally an instant cache hit) and steps
+    // to the next one on error. The large tier is only a sharper overlay on top: when it
+    // loads it covers the base, and when it fails or stalls nothing is lost. Low-RAM
+    // devices skip the overlay so only one poster bitmap is ever alive.
+    val largePoster = remember(movie.id, movie.largePosterPath) {
+        validatedPosterUrl(movie.largePosterPath)
+    }
+    val posterCandidates = remember(
         movie.id,
-        movie.largePosterPath,
+        largePoster,
         movie.mediumPosterPath,
         movie.posterPath,
+    ) {
+        listOfNotNull(
+            validatedPosterUrl(movie.mediumPosterPath),
+            validatedPosterUrl(movie.posterPath),
+            largePoster,
+        ).distinct()
+    }
+    var posterCandidateIndex by remember(posterCandidates) { mutableIntStateOf(0) }
+    var sharpPosterFailed by remember(largePoster) { mutableStateOf(value = false) }
+    val sharpPosterRequest = remember(
+        largePoster,
+        posterCandidates,
+        isLowRamDevice,
+        detailPosterWidthPx,
+        detailPosterHeightPx,
+    ) {
+        largePoster
+            ?.takeIf { !isLowRamDevice && it != posterCandidates.firstOrNull() }
+            ?.let { url ->
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .size(detailPosterWidthPx, detailPosterHeightPx)
+                    .crossfade(true)
+                    .build()
+            }
+    }
+    val posterRequest = remember(
+        posterCandidates,
+        posterCandidateIndex,
         detailPosterWidthPx,
         detailPosterHeightPx,
     ) {
         ImageRequest.Builder(context)
-            .data(preferredPosterUrl(movie.largePosterPath, movie.mediumPosterPath, movie.posterPath))
+            .data(posterCandidates.getOrNull(posterCandidateIndex))
             .size(detailPosterWidthPx, detailPosterHeightPx)
             // A crossfade keeps the previous and the incoming bitmap alive at the same
             // time. For the single largest image on the screen that doubles peak heap for
@@ -244,77 +356,117 @@ fun MovieDetailsScreen(
     }
 
     // ── Playback Logic (Stabilized) ───────────────────────────────────────────
-    val onAddMagnetAndPlayStable = remember(
-        playbackManager,
-        movie.id,
-        movie.title,
-        onTriggerPlayback,
-        s,
-    ) {
+    val playInOtherApp = remember(movie.id, onTriggerPlayback, s) {
         { link: String, title: String ->
+            viewModel.addToHistory(movie)
+            onTriggerPlayback()
+            PlaybackIntentHelper.playFallback(
+                context,
+                link,
+                title,
+                isMagnet = link.startsWith("magnet:", ignoreCase = true),
+                strings = s,
+            )
+        }
+    }
+    val playTorrent = remember(playbackManager, movie.id, playInOtherApp) {
+        { link: String, title: String, file: TorrentVideoFile?, startMs: Long? ->
             playbackGeneration += 1
             val generation = playbackGeneration
             playbackJob?.cancel()
-            val isMagnet = link.startsWith("magnet:", ignoreCase = true)
+            isProcessingTorrserver = false
+            pendingPlayback = null
+            resumeOffer = null
 
             if (playbackManager == null) {
-                viewModel.addToHistory(movie)
-                onTriggerPlayback()
-                PlaybackIntentHelper.playFallback(
-                    context,
-                    link,
-                    title,
-                    isMagnet = isMagnet,
-                    strings = s,
-                )
+                playInOtherApp(link, title)
             } else {
-                val infoHash = playbackManager.extractInfoHash(link)
                 isProcessingTorrserver = true
-                torrserverError = null
                 playbackJob = scope.launch {
                     try {
-                        val result = playbackManager.resolveStream(link, title, infoHash)
+                        val result = playbackManager.resolveStream(
+                            link = link,
+                            title = title,
+                            isSeries = movie.isSeries,
+                            fileId = file?.id,
+                        )
                         if (generation != playbackGeneration) return@launch
-                        when (result) {
-                            is PlaybackResult.Stream -> {
-                                viewModel.addToHistory(movie)
-                                onTriggerPlayback()
-                                PlaybackIntentHelper.playStream(
-                                    context,
-                                    result.url,
-                                    result.title,
-                                    s,
-                                )
-                            }
-                            is PlaybackResult.Error -> {
-                                torrserverError = s.actionUnavailableTitle
-                                viewModel.addToHistory(movie)
-                                onTriggerPlayback()
-                                PlaybackIntentHelper.playFallback(
-                                    context,
-                                    result.magnetUrl,
-                                    result.title,
-                                    isMagnet = isMagnet,
-                                    strings = s,
-                                )
-                            }
-                            is PlaybackResult.Fallback -> {
-                                viewModel.addToHistory(movie)
-                                onTriggerPlayback()
-                                PlaybackIntentHelper.playFallback(
-                                    context,
-                                    result.magnetUrl,
-                                    result.title,
-                                    isMagnet = isMagnet,
-                                    strings = s,
-                                )
-                            }
+                        // Asked only once the file is known: a torrent can turn out to be a pack,
+                        // and then the position belongs to whichever episode gets chosen.
+                        val itemKey = when {
+                            file != null -> PlaybackProgress.itemKey(file, isSeries = true)
+                            result is PlaybackResult.Stream ->
+                                PlaybackProgress.itemKey(title, movie.isSeries)
+                                    ?: PlaybackProgress.itemKey(result.file, movie.isSeries)
+                            else -> null
+                        }
+                        val resumeMs = itemKey?.let { key ->
+                            currentProgress.firstOrNull { it.itemKey == key }?.resumePositionMs
+                        }
+                        if (result is PlaybackResult.Stream && startMs == null && resumeMs != null) {
+                            resumeOffer = ResumeOffer(link, title, file, resumeMs)
+                        } else if (result is PlaybackResult.Stream && itemKey != null) {
+                            val started = PlaybackProgress(
+                                contentId = movie.id,
+                                itemKey = itemKey,
+                                infoHash = result.infoHash,
+                                fileId = result.file.id,
+                                fileName = result.file.name,
+                                positionMs = 0L,
+                                durationMs = 0L,
+                                finished = false,
+                                updatedAt = 0L,
+                            )
+                            viewModel.addToHistory(movie)
+                            viewModel.recordPlaybackStart(started, startMs ?: 0L)
+                            onTriggerPlayback()
+                            PlayerRelayActivity.start(
+                                context, result.url, result.title, startMs ?: 0L, started,
+                            )
+                        } else {
+                            pendingPlayback = PendingPlayback(link, title, file, startMs, result)
                         }
                     } finally {
                         if (generation == playbackGeneration) isProcessingTorrserver = false
                     }
                 }
             }
+        }
+    }
+    val onAddMagnetAndPlayStable = remember(playTorrent) {
+        { link: String, title: String -> playTorrent(link, title, null, null) }
+    }
+
+    resumeOffer?.let { offer ->
+        ResumeDialog(
+            positionMs = offer.positionMs,
+            s = s,
+            onResume = { playTorrent(offer.link, offer.title, offer.file, offer.positionMs) },
+            onStartOver = { playTorrent(offer.link, offer.title, offer.file, 0L) },
+            onDismiss = { resumeOffer = null },
+        )
+    }
+
+    pendingPlayback?.let { pending ->
+        when (val result = pending.result) {
+            is PlaybackResult.ChooseFile -> EpisodePickerDialog(
+                files = result.files,
+                s = s,
+                progress = progress,
+                onSelect = { file -> playTorrent(pending.link, pending.title, file, null) },
+                onDismiss = { pendingPlayback = null },
+            )
+            is PlaybackResult.Failed -> PlaybackFailureDialog(
+                reason = result.reason,
+                s = s,
+                onRetry = { playTorrent(pending.link, pending.title, pending.file, pending.startMs) },
+                onOpenElsewhere = {
+                    pendingPlayback = null
+                    playInOtherApp(pending.link, pending.title)
+                },
+                onDismiss = { pendingPlayback = null },
+            )
+            is PlaybackResult.Stream -> Unit
         }
     }
 
@@ -352,7 +504,7 @@ fun MovieDetailsScreen(
         if (unifiedTorrents.isNotEmpty()) {
             // Results are on screen, so the first row is the only correct landing spot,
             // even while other sources are still streaming in.
-            if (!pendingFirstRowFocus) return@LaunchedEffect
+            if (!pendingFirstRowFocus && userNavigated) return@LaunchedEffect
             listState.scrollToItem(0)
             repeat(FOCUS_REQUEST_ATTEMPTS) {
                 if (runCatching { firstFocus.requestFocus() }.isSuccess) {
@@ -406,17 +558,24 @@ fun MovieDetailsScreen(
     }
 
     // ── UI UI UI ─────────────────────────────────────────────────────────────
-    Box(modifier = Modifier.fillMaxSize().background(AlmostBlack)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AlmostBlack)
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown) userNavigated = true
+                false
+            },
+    ) {
         
         Column(modifier = Modifier.fillMaxSize()) {
             DetailsTopBar(
                 s = s,
                 // Film identity now lives in the bar itself, centred between the two nav
                 // buttons, so the results list can start higher on a 540dp TV.
-                title = listOfNotNull(
-                    movie.year?.toString()?.takeIf { it.isNotBlank() },
-                    movie.title.orEmpty().takeIf { it.isNotBlank() },
-                ).joinToString(" · "),
+                // Title only: the year moved to the fact row in the side pane, where it
+                // sits next to the rating instead of reading as part of the name.
+                title = movie.title.orEmpty(),
                 backFocus = backFocus,
                 onBack = onBack,
                 onRefresh = {
@@ -448,25 +607,60 @@ fun MovieDetailsScreen(
                         .width(232.dp)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color(0xFF23252B), Color(0xFF121317)),
-                            ),
-                        )
+                        .background(Surface1)
+                        .border(1.dp, Outline, RoundedCornerShape(18.dp))
                         .padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                    horizontalAlignment = Alignment.Start,
                 ) {
-                    // The film data leads the pane: genres and rating sit at the very top,
-                    // so the movie's facts are read before the eye travels down to the
-                    // buttons and the artwork.
-                    // Metadata only; the film title now lives in the top bar above.
-                    val metaLine = listOfNotNull(
-                        movie.genres?.takeIf { it.isNotEmpty() }?.joinToString(" · "),
-                        movie.rating?.takeIf { it > 0.0 }?.let { "⭐ ${formatRating(it)}" },
-                    ).joinToString("    ")
-                    if (metaLine.isNotBlank()) {
+                    // Fact row: year · ★ rating, then the genres on their own line.
+                    val year = movie.year?.takeIf { it > 0 }?.toString()
+                    val rating = movie.rating?.takeIf { it > 0.0 }
+                    if (year != null || rating != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (year != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .background(Surface2, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        year,
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                        lineHeight = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                            if (rating != null) {
+                                if (year != null) Spacer(Modifier.width(10.dp))
+                                Icon(
+                                    Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = RatingGold,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    formatRating(rating),
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    lineHeight = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    " / 10",
+                                    color = Grey,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
+                    }
+                    movie.genres?.takeIf { it.isNotEmpty() }?.let { genres ->
+                        Spacer(Modifier.height(8.dp))
                         Text(
-                            text = metaLine,
+                            text = genres.joinToString(" · "),
                             color = Grey,
                             fontSize = 13.sp,
                             lineHeight = 17.sp,
@@ -522,15 +716,33 @@ fun MovieDetailsScreen(
                     // layer for the rounded corners on every redraw of this pane. The
                     // pane background already separates the poster from the backdrop, so
                     // the stroke was pure cost.
-                    AsyncImage(
-                        model = posterRequest,
-                        contentDescription = movie.title,
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp)),
-                        contentScale = ContentScale.Crop,
-                    )
+                    ) {
+                        AsyncImage(
+                            model = posterRequest,
+                            contentDescription = movie.title,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                            onError = {
+                                if (posterCandidateIndex < posterCandidates.lastIndex) {
+                                    posterCandidateIndex += 1
+                                }
+                            },
+                        )
+                        if (sharpPosterRequest != null && !sharpPosterFailed) {
+                            AsyncImage(
+                                model = sharpPosterRequest,
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                                onError = { sharpPosterFailed = true },
+                            )
+                        }
+                    }
                 }
 
                 // Right pane: quality/sort filters and the magnet link list.
@@ -566,7 +778,6 @@ fun MovieDetailsScreen(
                     currentSort = aggUiState.currentSort,
                     onSortSelected = { option -> aggregatedViewModel.sortBy(option) },
                     isProcessingTorrserver = isProcessingTorrserver,
-                    torrserverError = torrserverError,
                     firstFocus = firstFocus,
                     retryFocus = retryFocus,
                     listState = listState,
@@ -581,6 +792,7 @@ fun MovieDetailsScreen(
                     onRetry = { aggregatedViewModel.searchMovies(movie, forceRefresh = true) },
                     onAddMagnetAndPlay = onAddMagnetAndPlayStable,
                     onOpenBrowser = onOpenBrowser,
+                    isSeries = movie.isSeries,
             )
                 }
             }
@@ -659,7 +871,6 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
     currentSort: AggregatedTorrentViewModel.SortOption,
     onSortSelected: (AggregatedTorrentViewModel.SortOption) -> Unit,
     isProcessingTorrserver: Boolean,
-    torrserverError: String?,
     firstFocus: FocusRequester,
     retryFocus: FocusRequester,
     listState: LazyListState,
@@ -674,9 +885,37 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
     onRetry: () -> Unit,
     onAddMagnetAndPlay: (String, String) -> Unit,
     onOpenBrowser: (String) -> Unit,
+    /** Series get season chips and episode groups; movies keep the flat list. */
+    isSeries: Boolean = false,
 ) {
     Column(modifier = Modifier.weight(1f)) {
         var showSortMenu by remember { mutableStateOf(value = false) }
+
+        // Season navigation. `null` means "not chosen yet": land on the first season.
+        var seasonFilter by remember { mutableStateOf<SeasonFilter?>(null) }
+        val seasons = remember(unifiedTorrents, isSeries) {
+            if (isSeries) SeasonGrouping.seasons(unifiedTorrents) else emptyList()
+        }
+        val hasOtherReleases = remember(unifiedTorrents, seasons) {
+            seasons.isNotEmpty() && SeasonGrouping.hasOther(unifiedTorrents)
+        }
+        val effectiveSeason = remember(unifiedTorrents, seasons, seasonFilter) {
+            if (seasons.isEmpty()) {
+                SeasonFilter.All
+            } else {
+                SeasonGrouping.resolve(
+                    unifiedTorrents,
+                    seasonFilter ?: SeasonGrouping.defaultFilter(unifiedTorrents),
+                )
+            }
+        }
+        val listEntries = remember(unifiedTorrents, effectiveSeason) {
+            SeasonGrouping.entries(unifiedTorrents, effectiveSeason)
+        }
+        // A new season starts at its top, not at the scroll offset of the previous one.
+        LaunchedEffect(effectiveSeason) {
+            if (listEntries.isNotEmpty()) listState.scrollToItem(0)
+        }
 
         // The per-provider progress chips (SourceLoadingChip) used to be rendered here.
         // They showed raw provider names - "TorrentsCSV", "YTS", "TPB" - as soon as Details
@@ -686,105 +925,67 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
         // `sourceErrors` is still surfaced, but only in the "no sources" empty state, where
         // the failure text is the actionable message rather than decorative chrome.
 
-        Row(
-            modifier = Modifier.fillMaxWidth(), // Fără height fix: butonul Sort (~36dp) era tăiat la 30dp
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if ((unifiedTorrents.isNotEmpty()) && (qualities.size > 1)) {
+        // Compact header: every filter on ONE line of 32dp pills (quality chips scroll in the
+        // remaining width and fade at its edge), seasons on a second line for series only.
+        // The result count lives in the "All" chip. This keeps the release list as tall as
+        // possible: the previous three-line header left room for barely five magnet rows.
+        if (unifiedTorrents.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 val qualityListState = rememberLazyListState()
                 LazyRow(
                     state = qualityListState,
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            if (qualityListState.canScrollForward) {
+                                val fade = 48.dp.toPx()
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        listOf(Color.Black, Color.Transparent),
+                                        startX = size.width - fade,
+                                        endX = size.width,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        },
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     contentPadding = PaddingValues(vertical = 2.dp),
                     flingBehavior = rememberSnapFlingBehavior(lazyListState = qualityListState, snapPosition = SnapPosition.Start),
                 ) {
-                    items(qualities, key = { it }) { quality ->
-                        val isSelected = selectedQualityFilter == quality
-                        val interactionSource = remember { MutableInteractionSource() }
-                        val isFocused by interactionSource.collectIsFocusedAsState()
-
-                        // FOCUS SIMPLU: fără scale animat — doar culorile chip-ului schimbă.
-
-                        FilterChip(
-                            selected = isSelected,
+                    val shownQualities = if (qualities.size > 1) qualities else listOf("All")
+                    items(shownQualities, key = { it }) { quality ->
+                        val showCount = quality == "All" && !isLoading && searchStats != null
+                        CompactPill(
+                            text = if (showCount) "$quality · ${unifiedTorrents.size}" else quality,
+                            selected = selectedQualityFilter == quality,
                             onClick = { onQualitySelected(quality) },
-                            interactionSource = interactionSource,
-                            label = { 
-                                Text(
-                                    text = quality, 
-                                    fontWeight = if (isSelected || isFocused) FontWeight.Black else FontWeight.Medium,
-                                    fontSize = 14.sp,
-                                ) 
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = SoftBlue,
-                                containerColor = if (isFocused) Color.White else Color(0xFF262626),
-                                labelColor = if (isFocused) Color.Black else Color.White,
-                                selectedLabelColor = Color.Black,
-                            ),
-                            shape = RoundedCornerShape(16.dp),
-                            border = FilterChipDefaults.filterChipBorder(
-                                borderColor = Color.White.copy(alpha = 0.1f),
-                                selectedBorderColor = SoftBlue,
-                                borderWidth = 1.dp,
-                                selectedBorderWidth = 2.dp,
-                                enabled = true,
-                                selected = isSelected,
-                            ),
                         )
                     }
                 }
-            } else {
-                Spacer(Modifier.weight(1f))
-            }
 
-            // --- Torrent language filter (only releases in the app language) ---
-            if (unifiedTorrents.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                val languageChipInteraction = remember { MutableInteractionSource() }
-                val languageChipFocused by languageChipInteraction.collectIsFocusedAsState()
-                FilterChip(
+                Spacer(Modifier.width(12.dp))
+                // Constant label: on/off is the fill and the check mark, so the pill never
+                // changes width when toggled and never shoves the quality chips around.
+                CompactPill(
+                    text = s.torrentLanguageFilter,
                     selected = languageFilterEnabled,
                     onClick = onToggleLanguageFilter,
-                    interactionSource = languageChipInteraction,
-                    label = {
-                        Text(
-                            text = if (languageFilterEnabled) s.torrentLanguageFilter else s.allFilter,
-                            fontWeight = if (languageFilterEnabled || languageChipFocused) FontWeight.Black else FontWeight.Medium,
-                            fontSize = 14.sp,
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = SoftBlue,
-                        containerColor = if (languageChipFocused) Color.White else Color(0xFF262626),
-                        labelColor = if (languageChipFocused) Color.Black else Color.White,
-                        selectedLabelColor = Color.Black
-                    ),
-                    shape = RoundedCornerShape(16.dp),
-                    border = FilterChipDefaults.filterChipBorder(
-                        borderColor = Color.White.copy(alpha = 0.1f),
-                        selectedBorderColor = SoftBlue,
-                        borderWidth = 1.dp,
-                        selectedBorderWidth = 2.dp,
-                        enabled = true,
-                        selected = languageFilterEnabled
-                    )
+                    icon = if (languageFilterEnabled) Icons.Default.Check else Icons.Default.Language,
                 )
-            }
 
-            // --- Sort selector ---
-            if (unifiedTorrents.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Box {
-                    // The label list is memoized on its real inputs. The previous code built it
-                    // with `sortOptions.map(sortLabel)` on every recomposition, allocating a new
-                    // list each time and making `HorizontalSelectionMenu`'s LaunchedEffect key
-                    // change on every frame while the menu was open.
                     val sortOptions = remember { AggregatedTorrentViewModel.SortOption.entries.toList() }
                     val sortLabels = remember(s, sortOptions) {
                         sortOptions.map { option ->
                             when (option) {
+                                AggregatedTorrentViewModel.SortOption.RECOMMENDED -> s.sortRecommended
                                 AggregatedTorrentViewModel.SortOption.DATE_DESC -> s.sortDate
                                 AggregatedTorrentViewModel.SortOption.SEEDS_DESC -> s.sortSeeds
                                 AggregatedTorrentViewModel.SortOption.QUALITY_DESC -> s.sortQuality
@@ -793,10 +994,13 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                             }
                         }
                     }
-                    NetflixHeaderButton(
-                        text = "${s.sortBy}: ${sortLabels[sortOptions.indexOf(currentSort)]}",
-                        icon = Icons.AutoMirrored.Filled.Sort,
+                    // The sort icon already says "sort by"; the pill shows only the criterion.
+                    CompactPill(
+                        text = sortLabels[sortOptions.indexOf(currentSort)],
+                        selected = false,
                         onClick = { showSortMenu = true },
+                        icon = Icons.AutoMirrored.Filled.Sort,
+                        contentDescription = "${s.sortBy}: ${sortLabels[sortOptions.indexOf(currentSort)]}",
                     )
                     HorizontalSelectionMenu(
                         expanded = showSortMenu,
@@ -804,9 +1008,7 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                         items = sortLabels,
                         selectedItem = sortLabels[sortOptions.indexOf(currentSort)],
                         // Resolved by index rather than by comparing localized labels: two
-                        // options can share a label in some translation, and the old
-                        // `firstOrNull { sortLabel(it) == label }` then silently selected the
-                        // wrong sort order.
+                        // options can share a label in some translation.
                         onItemSelected = { label ->
                             showSortMenu = false
                             sortLabels.indexOf(label)
@@ -817,7 +1019,40 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                     )
                 }
             }
+        }
 
+        // --- Seasons (series only) ---
+        if (seasons.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
+            ) {
+                item(key = "all") {
+                    CompactPill(
+                        text = s.allSeasons,
+                        selected = effectiveSeason == SeasonFilter.All,
+                        onClick = { seasonFilter = SeasonFilter.All },
+                    )
+                }
+                items(seasons, key = { "s$it" }) { number ->
+                    CompactPill(
+                        text = s.seasonLabel.format(number),
+                        selected = effectiveSeason == SeasonFilter.Season(number),
+                        onClick = { seasonFilter = SeasonFilter.Season(number) },
+                    )
+                }
+                if (hasOtherReleases) {
+                    item(key = "other") {
+                        CompactPill(
+                            text = s.completeSeries,
+                            selected = effectiveSeason == SeasonFilter.Other,
+                            onClick = { seasonFilter = SeasonFilter.Other },
+                        )
+                    }
+                }
+            }
         }
 
         // --- Torrserver status: own line, never inside the filter Row above ---
@@ -833,59 +1068,16 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
         // is processing, and the status message is never truncated.
         // Rendered only while there is something to report, so the common case keeps the
         // single-row header and the results list keeps its full height.
-        if ((isProcessingTorrserver) || (torrserverError != null)) {
+        if (isProcessingTorrserver) {
             Spacer(Modifier.height(6.dp))
-            Column(
+            TorrserverProcessingBanner(
+                message = s.processingTorrserver,
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (isProcessingTorrserver) {
-                    TorrserverProcessingBanner(
-                        message = s.processingTorrserver,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                torrserverError?.let {
-                    TorrserverErrorBanner(
-                        message = s.torrserverError.format(it),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-        }
-        
-        Spacer(Modifier.height(8.dp))
-
-        // Result provenance: how many rows the sources returned, how many survived the
-        // active filters, and how long the search took. The source counts that used to
-        // appear here ("3/8 sources") were removed: the provider count is an
-        // implementation detail of `defaultScrapers()` and telling the user how many
-        // configured indexes existed meant nothing actionable, while changing with every
-        // provider trim. `resultsSummary` was already translated into every supported
-        // locale, so this only removed its two source placeholders.
-        // Hidden while loading and for the zero-result states, where the empty-state text below
-        // already explains the situation and a "0 results" header would only contradict it.
-        val stats = searchStats
-        if ((!isLoading) && (unifiedTorrents.isNotEmpty()) && (stats != null)) {
-            val hiddenByFilter = totalResultsCount - unifiedTorrents.size
-            Text(
-                text = buildString {
-                    append(
-                        s.resultsSummary.format(
-                            unifiedTorrents.size,
-                            stats.durationMs,
-                        )
-                    )
-                    if (hiddenByFilter > 0) append("  ·  +$hiddenByFilter")
-                },
-                color = Grey,
-                fontSize = 12.sp,
-                lineHeight = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(6.dp))
         }
+
+        Spacer(Modifier.height(4.dp))
+
 
         if (unifiedTorrents.isEmpty() && isLoading) {
             Box(
@@ -986,7 +1178,10 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
         } else {
             // Hoisted out of the LazyColumn scope: the LazyListScope lambda is not a
             // @Composable context, so `remember` is not permitted there.
-            val firstRowHash = remember(unifiedTorrents) { unifiedTorrents.firstOrNull()?.infoHash }
+            // First *release* row on screen (episode headers are not focusable).
+            val firstRowHash = remember(listEntries) {
+                listEntries.firstNotNullOfOrNull { (it as? SeasonListEntry.Row)?.torrent?.infoHash }
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -994,14 +1189,19 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                 contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)
             ) {
                 items(
-                    items = unifiedTorrents,
-                    // The infohash already uniquely identifies a row after
-                    // aggregation/deduplication, so no string concatenation is
-                    // needed. The previous "${source}_${infoHash}" key allocated a
-                    // new String for every visible row on every measure/layout pass.
-                    key = { it.infoHash },
-                    contentType = { "torrent" },
-                ) { torrent ->
+                    items = listEntries,
+                    // Rows are keyed by infohash (unique after aggregation/deduplication);
+                    // headers by season+episode.
+                    key = { it.key },
+                    contentType = { if (it is SeasonListEntry.Header) "header" else "torrent" },
+                ) { entry ->
+                    if (entry is SeasonListEntry.Header) {
+                        EpisodeHeader(
+                            text = if (entry.episode == 0) s.fullSeason else s.episodeLabel.format(entry.episode),
+                        )
+                        return@items
+                    }
+                    val torrent = (entry as SeasonListEntry.Row).torrent
                     UnifiedTorrentRowOptimized(
                         torrent = torrent,
                         torrserverAddress = torrserverAddress,
@@ -1018,6 +1218,96 @@ private fun ColumnScope.TorrentResultsColumnOptimized(
                 }
             }
         }
+    }
+}
+
+/** Section title inside a season ("Full season", "Episode 3"). Not a focus target. */
+@Composable
+private fun EpisodeHeader(text: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 4.dp)
+            .semantics { heading() },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            color = Grey,
+            fontSize = 13.sp,
+            lineHeight = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.width(12.dp))
+        Box(
+            Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(Outline)
+        )
+    }
+}
+
+/**
+ * 32dp selectable pill for the details header (quality, language, sort, seasons).
+ *
+ * Hand-rolled instead of Material's FilterChip: FilterChip enforces a 48dp minimum touch
+ * target, so every chip row cost ~56dp of the list's height on a 540dp TV. States:
+ * idle = dark surface, selected = blue, focused = white (and a blue ring when the focused
+ * pill is also the selected one, so both facts stay visible).
+ */
+@Composable
+private fun CompactPill(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    icon: ImageVector? = null,
+    contentDescription: String? = null,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(16.dp)
+    val background = when {
+        isFocused -> Color.White
+        selected -> SoftBlue
+        else -> Surface2
+    }
+    val foreground = if (isFocused || selected) Color.Black else TextPrimary
+    Row(
+        modifier = Modifier
+            .height(32.dp)
+            .clip(shape)
+            .background(background)
+            .border(
+                width = if (isFocused && selected) 2.dp else 1.dp,
+                color = if (isFocused && selected) SoftBlue else Outline,
+                shape = shape,
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics {
+                this.selected = selected
+                if (contentDescription != null) this.contentDescription = contentDescription
+            }
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = text,
+            color = foreground,
+            fontSize = 13.sp,
+            lineHeight = 15.sp,
+            fontWeight = if (selected || isFocused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1040,7 +1330,12 @@ private fun UnifiedTorrentRowOptimized(
     // An animation per row keeps a recomposition frame and an interpolator alive for every
     // visible card, and D-pad focus is instantaneous here anyway (the row simply turns
     // white). This is the cheapest win available on constrained TVs.
-    val backgroundColor = if (isFocused) Color.White else Color(0xFF1E1E1E).copy(alpha = 0.7f)
+    // Focused row lifts to a lighter surface with a white ring instead of flipping to a white
+    // fill: the text keeps its colours (green seeds, amber peers, quality badge), so the eye
+    // does not have to re-read the whole row every time focus moves.
+    val backgroundColor = if (isFocused) Surface2 else Surface1
+    val fg = TextPrimary
+    val dim = Grey
 
     val safeOriginalLink = remember(torrent.originalLink) {
         torrent.originalLink?.let(::validateHttpsUrl)
@@ -1073,8 +1368,8 @@ private fun UnifiedTorrentRowOptimized(
         color = backgroundColor,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
-            width = if (isFocused) 3.dp else 1.dp,
-            color = if (isFocused) Color.White else Color.White.copy(alpha = 0.1f)
+            width = if (isFocused) 2.5.dp else 1.dp,
+            color = if (isFocused) Color.White else Outline
         ),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
@@ -1107,27 +1402,27 @@ private fun UnifiedTorrentRowOptimized(
                     .semantics(mergeDescendants = true) { contentDescription = torrentDescription },
             ) {
                 Text(
-                    text = torrent.title,
-                    color = if (isFocused) Color.Black else Color.White,
+                    text = remember(torrent.title) { displayReleaseTitle(torrent.title) },
+                    color = fg,
                     fontSize = 15.sp,
-                    fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 18.sp
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 3.dp)) {
-                    QualityBadge(torrent.quality, isFocused)
+                    QualityBadge(torrent.quality)
                     Spacer(Modifier.width(12.dp))
-                    Text(torrent.size, color = if (isFocused) Color.DarkGray else Grey, fontSize = 12.sp, lineHeight = 14.sp)
+                    Text(torrent.size, color = dim, fontSize = 12.sp, lineHeight = 14.sp)
                     Spacer(Modifier.width(12.dp))
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.TrendingUp,
                         contentDescription = s.sortSeeds,
-                        tint = if (isFocused) Color.Black else Color(0xFF4CAF50),
+                        tint = SeedGreen,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text(torrent.seeds.toString(), color = if (isFocused) Color.Black else Color(0xFF4CAF50), fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(torrent.seeds.toString(), color = SeedGreen, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.ExtraBold)
                     // Leechers, previously parsed but never shown. A release with 0 seeders and a
                     // healthy peer count is still playable on many clients, so this is the info
                     // that tells apart a dead release from a merely unpopular one.
@@ -1136,13 +1431,13 @@ private fun UnifiedTorrentRowOptimized(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.TrendingDown,
                             contentDescription = s.peers,
-                            tint = if (isFocused) Color.Black else Color(0xFFFF9800),
+                            tint = PeerAmber,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
                             torrent.peers.toString(),
-                            color = if (isFocused) Color.Black else Color(0xFFFF9800),
+                            color = PeerAmber,
                             fontSize = 12.sp,
                             lineHeight = 14.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -1150,7 +1445,8 @@ private fun UnifiedTorrentRowOptimized(
                     }
                     torrent.seasonEpisode?.let {
                         Spacer(Modifier.width(10.dp))
-                        Text(it, color = if (isFocused) Color.Black else SoftBlue, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold)
+                        // A season pack is tagged SxxE00; "S01" reads right, "S01E00" looks like a bug.
+                        Text(it.removeSuffix("E00"), color = SoftBlue, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold)
                     }
                     // Release age, and the audio language of the release. Both were already
                     // known to the model; only the quality badge was reaching the screen.
@@ -1159,22 +1455,22 @@ private fun UnifiedTorrentRowOptimized(
                         Icon(
                             imageVector = Icons.Default.CalendarMonth,
                             contentDescription = s.uploadedOn,
-                            tint = if (isFocused) Color.DarkGray else Grey,
+                            tint = dim,
                             modifier = Modifier.size(13.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text(it, color = if (isFocused) Color.DarkGray else Grey, fontSize = 12.sp, lineHeight = 14.sp)
+                        Text(it, color = dim, fontSize = 12.sp, lineHeight = 14.sp)
                     }
                     torrent.language?.takeIf { it.isNotBlank() }?.let { language ->
                         Spacer(Modifier.width(10.dp))
                         Icon(
                             imageVector = Icons.Default.Language,
                             contentDescription = language,
-                            tint = if (isFocused) Color.DarkGray else Grey,
+                            tint = dim,
                             modifier = Modifier.size(13.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text(language.uppercase(), color = if (isFocused) Color.DarkGray else Grey, fontSize = 12.sp, lineHeight = 14.sp)
+                        Text(language.uppercase(), color = dim, fontSize = 12.sp, lineHeight = 14.sp)
                     }
                 }
             }
@@ -1212,12 +1508,14 @@ private fun UnifiedTorrentRowOptimized(
 
             // Playback affordance. It is intentionally NOT a separate focus target: the whole row
             // is already the play action, and an extra stop between "row" and "play" would make
-            // the most common action need an extra keypress. It stays as a state indicator.
+            // the most common action need an extra keypress. It answers to touch only.
             Box(
                 modifier = Modifier
                     .size(40.dp)
+                    .focusProperties { canFocus = false }
+                    .clickable { onAddMagnetAndPlay(torrent.magnetUrl, torrent.title) }
                     .background(
-                        color = if (isFocused) Color.Black.copy(alpha = 0.05f) else Color.White.copy(alpha = 0.05f),
+                        color = if (isFocused) SoftBlue else Color.White.copy(alpha = 0.06f),
                         shape = RoundedCornerShape(20.dp)
                     )
                     .semantics { contentDescription = s.playTorrent },
@@ -1226,7 +1524,7 @@ private fun UnifiedTorrentRowOptimized(
                 Icon(
                     imageVector = if (torrserverAddress.isBlank()) Icons.Default.OpenInBrowser else Icons.Default.PlayArrow,
                     contentDescription = null,
-                    tint = if (isFocused) Color.Black else SoftBlue,
+                    tint = if (isFocused) Color.White else SoftBlue,
                     modifier = Modifier.size(26.dp)
                 )
             }

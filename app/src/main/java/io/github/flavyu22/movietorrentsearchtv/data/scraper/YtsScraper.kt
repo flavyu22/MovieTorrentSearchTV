@@ -12,7 +12,12 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 
-class YtsScraper(private val client: OkHttpClient) : TorrentScraper {
+class YtsScraper internal constructor(
+    private val client: OkHttpClient,
+    private val mirrors: MirrorPool,
+) : TorrentScraper {
+    constructor(client: OkHttpClient) : this(client, ytsMirrorPool)
+
     override val source = TorrentSource(
         name = "YTS",
         url = DOMAINS.first(),
@@ -65,9 +70,9 @@ class YtsScraper(private val client: OkHttpClient) : TorrentScraper {
 
     private suspend fun fetchFromMirrors(query: String): List<UnifiedTorrent> {
         val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name()).replace("+", "%20")
-        return firstSuccessfulMirror(DOMAINS.map { domain ->
-            suspend { fetchYtsJson("$domain/api/v2/list_movies.json?query_term=$encodedQuery&limit=50") }
-        })
+        return mirrors.fetch { domain ->
+            fetchYtsJson("$domain/api/v2/list_movies.json?query_term=$encodedQuery&limit=50")
+        }
     }
 
     /** `"Dune Part Two 2024"` -> `"Dune Part Two"`; null when the query has no trailing year. */
@@ -128,7 +133,7 @@ class YtsScraper(private val client: OkHttpClient) : TorrentScraper {
                     movieYear?.let { append(" (").append(it).append(')') }
                     if (quality != "Unknown") append(' ').append(quality)
                 }.take(MAX_TORRENT_TITLE_CHARS)
-                val encodedName = URLEncoder.encode(displayTitle, Charsets.UTF_8.name())
+                val encodedName = encodeMagnetName(displayTitle)
                 val uploadDate = torrent.optString("date_uploaded")
                     .take(MAX_SOURCE_VALUE_CHARS)
                     .ifBlank {

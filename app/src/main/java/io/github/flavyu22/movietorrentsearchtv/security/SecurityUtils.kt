@@ -137,13 +137,12 @@ object SecurityUtils {
         }.getOrElse { return@synchronized AuthenticationResult.CorruptConfiguration }
 
         if (MessageDigest.isEqual(actual, expected)) {
-            preferences.edit {
+            preferences.edit(commit = true) {
                 remove(KEY_FAILED_ATTEMPTS)
                 remove(KEY_LOCKED_UNTIL)
                 // commit() is deliberate: the lockout counters must be on disk before the
                 // next authentication attempt is served, so the attempt history cannot be
                 // lost to an in-flight apply() when the process is killed.
-                commit()
             }
             return@synchronized AuthenticationResult.Success(credentialCreated = false)
         }
@@ -151,12 +150,11 @@ object SecurityUtils {
         val failedAttempts = preferences.getInt(KEY_FAILED_ATTEMPTS, 0)
             .coerceAtLeast(0) + 1
         val delayMs = lockoutForAttempt(failedAttempts)
-        preferences.edit {
+        preferences.edit(commit = true) {
             putInt(KEY_FAILED_ATTEMPTS, failedAttempts)
             putLong(KEY_LOCKED_UNTIL, nowEpochMs + delayMs)
             // commit() is deliberate: a lost write here would reset the failed-attempt
             // counter and let an attacker brute-force the local PIN without lockout.
-            commit()
         }
         AuthenticationResult.InvalidCredential(delayMs)
     }
@@ -240,7 +238,11 @@ object SecurityUtils {
     }
 
     private fun String.hexToBytes(): ByteArray? {
-        if (length % 2 != 0 || !matches(Regex("[0-9a-fA-F]+"))) return null
+        // ASCII-only hex check without compiling a Regex on every call (same accept set as
+        // the previous `[0-9a-fA-F]+`).
+        if (length == 0 || length % 2 != 0 ||
+            !all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        ) return null
         return runCatching {
             ByteArray(length / 2) { index ->
                 substring(index * 2, index * 2 + 2).toInt(16).toByte()

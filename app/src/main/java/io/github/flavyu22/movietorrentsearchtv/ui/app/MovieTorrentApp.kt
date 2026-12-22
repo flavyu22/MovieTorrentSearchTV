@@ -37,7 +37,11 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import io.github.flavyu22.movietorrentsearchtv.navigation.AppNavGraph
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackIntentHelper
 import io.github.flavyu22.movietorrentsearchtv.playback.PlaybackResult
+import io.github.flavyu22.movietorrentsearchtv.playback.PlayerRelayActivity
 import io.github.flavyu22.movietorrentsearchtv.playback.TorrserverPlaybackManager
+import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverCredentials
+import io.github.flavyu22.movietorrentsearchtv.ui.components.EpisodePickerDialog
+import io.github.flavyu22.movietorrentsearchtv.ui.components.PlaybackFailureDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.ExitDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.LogoutDialog
 import io.github.flavyu22.movietorrentsearchtv.ui.dialogs.UpdateDialog
@@ -45,7 +49,6 @@ import io.github.flavyu22.movietorrentsearchtv.ui.screens.LoginScreen
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.AlmostBlack
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AppViewModel
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.MovieViewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -66,6 +69,10 @@ fun MovieTorrentApp(
     val movieViewModel: MovieViewModel = viewModel()
     val playbackScope = rememberCoroutineScope()
     var magnetPlaybackJob by remember { mutableStateOf<Job?>(null) }
+    // An external magnet that did not start: its episodes, or why it failed.
+    var pendingMagnetResult by remember {
+        mutableStateOf<Pair<String, PlaybackResult>?>(null)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -94,6 +101,7 @@ fun MovieTorrentApp(
             if (shouldShowApp) {
                 magnetPlaybackJob?.cancel()
                 magnetPlaybackJob = null
+                pendingMagnetResult = null
             }
         }
     }
@@ -133,66 +141,77 @@ fun MovieTorrentApp(
                     movieViewModel.torrserverAddress.collectAsStateWithLifecycle()
                 val request = appUiState.magnetPlaybackRequest
 
+                val strings = appUiState.strings
+                val openMagnetElsewhere = { magnet: String ->
+                    viewModel.onPlaybackTriggered()
+                    PlaybackIntentHelper.playFallback(
+                        context,
+                        magnet,
+                        strings.magnetSources,
+                        true,
+                        strings,
+                    )
+                }
+                suspend fun playMagnet(magnet: String, fileId: Int? = null) {
+                    pendingMagnetResult = null
+                    if (torrserverAddress.isBlank()) {
+                        openMagnetElsewhere(magnet)
+                        return
+                    }
+                    val result = TorrserverPlaybackManager(
+                        baseUrl = torrserverAddress,
+                        authorization = TorrserverCredentials
+                            .load(context, torrserverAddress).authorization(),
+                    ).resolveStream(magnet, strings.magnetSources, fileId = fileId)
+                    currentCoroutineContext().ensureActive()
+                    if (result is PlaybackResult.Stream) {
+                        viewModel.onPlaybackTriggered()
+                        PlayerRelayActivity.start(context, result.url, result.title)
+                    } else {
+                        pendingMagnetResult = magnet to result
+                    }
+                }
+
                 // A key change cancels the previous resolution. The manager bridges
                 // coroutine cancellation to OkHttp Call.cancel(), so only one external
                 // magnet job can reach a player launch.
                 LaunchedEffect(request?.id) {
-                    magnetPlaybackJob?.cancel()
                     request ?: return@LaunchedEffect
+                    magnetPlaybackJob?.cancel()
                     magnetPlaybackJob = playbackScope.launch {
                         val runningJob = currentCoroutineContext()[Job]
                         try {
-                            val result = if (torrserverAddress.isBlank()) {
-                                PlaybackResult.Fallback(
-                                    request.magnet,
-                                    appUiState.strings.magnetSources,
-                                )
-                            } else {
-                                try {
-                                    TorrserverPlaybackManager(torrserverAddress)
-                                        .resolveStream(
-                                            request.magnet,
-                                            appUiState.strings.magnetSources,
-                                        )
-                                } catch (cancellation: CancellationException) {
-                                    throw cancellation
-                                } catch (_: Exception) {
-                                    PlaybackResult.Error(
-                                        "",
-                                        request.magnet,
-                                        appUiState.strings.magnetSources,
-                                    )
-                                }
-                            }
-
-                            currentCoroutineContext().ensureActive()
-                            viewModel.onPlaybackTriggered()
-                            when (result) {
-                                is PlaybackResult.Stream -> PlaybackIntentHelper.playStream(
-                                    context,
-                                    result.url,
-                                    result.title,
-                                    appUiState.strings,
-                                )
-                                is PlaybackResult.Fallback -> PlaybackIntentHelper.playFallback(
-                                    context,
-                                    result.magnetUrl,
-                                    result.title,
-                                    true,
-                                    appUiState.strings,
-                                )
-                                is PlaybackResult.Error -> PlaybackIntentHelper.playFallback(
-                                    context,
-                                    result.magnetUrl,
-                                    result.title,
-                                    true,
-                                    appUiState.strings,
-                                )
-                            }
+                            playMagnet(request.magnet)
                         } finally {
                             viewModel.completeMagnetPlayback(request.id)
                             if (magnetPlaybackJob == runningJob) magnetPlaybackJob = null
                         }
+                    }
+                }
+
+                pendingMagnetResult?.let { (magnet, result) ->
+                    val replay = { fileId: Int? ->
+                        magnetPlaybackJob?.cancel()
+                        magnetPlaybackJob = playbackScope.launch { playMagnet(magnet, fileId) }
+                    }
+                    when (result) {
+                        is PlaybackResult.ChooseFile -> EpisodePickerDialog(
+                            files = result.files,
+                            s = strings,
+                            onSelect = { file -> replay(file.id) },
+                            onDismiss = { pendingMagnetResult = null },
+                        )
+                        is PlaybackResult.Failed -> PlaybackFailureDialog(
+                            reason = result.reason,
+                            s = strings,
+                            onRetry = { replay(null) },
+                            onOpenElsewhere = {
+                                pendingMagnetResult = null
+                                openMagnetElsewhere(magnet)
+                            },
+                            onDismiss = { pendingMagnetResult = null },
+                        )
+                        is PlaybackResult.Stream -> Unit
                     }
                 }
             }

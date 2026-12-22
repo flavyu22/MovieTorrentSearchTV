@@ -4,6 +4,8 @@ import io.github.flavyu22.movietorrentsearchtv.data.scraper.normalizeQualityLabe
 import io.github.flavyu22.movietorrentsearchtv.model.UnifiedTorrent
 import io.github.flavyu22.movietorrentsearchtv.util.TorrentMatcher
 import io.github.flavyu22.movietorrentsearchtv.viewmodel.AggregatedTorrentViewModel.SortOption
+import kotlin.math.log2
+import kotlin.math.roundToInt
 
 /**
  * Outcome of one filter/sort pass over the accumulated source rows.
@@ -34,8 +36,8 @@ internal data class FilteredTorrentResults(
 internal object TorrentResultFilter {
 
     /**
-     * @param appLanguage resolved app language code ("EN", "RO", …). Only consulted when
-     *   [languageFilter] is `true`; pass a blank string to skip the language pass.
+     * @param appLanguage resolved app language code ("EN", "RO", …). Consulted when
+     *   [languageFilter] is `true` and by [SortOption.RECOMMENDED].
      */
     fun filterAndSort(
         baseResults: List<UnifiedTorrent>,
@@ -77,6 +79,8 @@ internal object TorrentResultFilter {
         }
 
         val sorted = when (sort) {
+            SortOption.RECOMMENDED -> sortByRecommendation(filtered, seriesMode, appLanguage)
+
             SortOption.QUALITY_DESC ->
                 if (seriesMode) filtered.sortedWith(QUALITY_SERIES_COMPARATOR) else filtered.sorted()
 
@@ -95,6 +99,59 @@ internal object TorrentResultFilter {
         val qualities = labels.distinct().sortedByDescending(UnifiedTorrent::qualityScoreFor)
         return FilteredTorrentResults(sorted, rows.size, listOf("All") + qualities)
     }
+
+    /** Scores each row once, then sorts; series keep their episode order first. */
+    private fun sortByRecommendation(
+        rows: List<UnifiedTorrent>,
+        seriesMode: Boolean,
+        appLanguage: String,
+    ): List<UnifiedTorrent> = rows
+        .map { it to recommendationScore(it, appLanguage) }
+        .sortedWith { (first, firstScore), (second, secondScore) ->
+            val byEpisode = if (seriesMode) {
+                (first.seasonEpisode ?: LAST_EPISODE_KEY)
+                    .compareTo(second.seasonEpisode ?: LAST_EPISODE_KEY)
+            } else {
+                0
+            }
+            when {
+                byEpisode != 0 -> byEpisode
+                firstScore != secondScore -> secondScore.compareTo(firstScore)
+                else -> compareQualityThenSeeds(first, second)
+            }
+        }
+        .map { it.first }
+
+    /**
+     * What is most likely to play well on a TV. Seeders count logarithmically (going from 2 to
+     * 20 matters, from 500 to 900 does not); 1080p and 2160p are worth the same, so the better
+     * seeded one wins; very large files are pushed down because they rarely stream smoothly.
+     */
+    internal fun recommendationScore(torrent: UnifiedTorrent, appLanguage: String): Int {
+        val seeds = torrent.seeds.coerceIn(0, MAX_SCORED_SEEDS)
+        val health = if (seeds == 0) -80 else (12 * log2(seeds + 1.0)).roundToInt()
+        val quality = when (normalizeQualityLabel(torrent.quality)) {
+            "CAM" -> -150
+            "4320p" -> 20
+            "2160p", "1080p" -> 60
+            "720p" -> 40
+            "480p" -> 10
+            else -> 15
+        }
+        val size = torrent.sizeInBytes
+        val sizePenalty = when {
+            size > 60 * GIB -> 60
+            size > 25 * GIB -> 30
+            else -> 0
+        }
+        val language = if (appLanguage.isNotBlank() &&
+            TorrentMatcher.isInAppLanguage(torrent.title, appLanguage)
+        ) 30 else 0
+        return health + quality + language - sizePenalty
+    }
+
+    private const val MAX_SCORED_SEEDS = 1_000
+    private const val GIB = 1024L * 1024L * 1024L
 
     // ─── Precompiled, allocation-free comparators ─────────────────────────────────────────
     //

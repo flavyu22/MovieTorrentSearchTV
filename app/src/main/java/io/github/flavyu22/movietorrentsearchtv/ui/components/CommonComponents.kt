@@ -54,6 +54,20 @@ import androidx.compose.ui.window.PopupProperties
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.SoftBlue
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Grey
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Outline
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Quality1080
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Quality4K
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Quality720
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.RatingGold
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.Surface2
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.TextMuted
+import io.github.flavyu22.movietorrentsearchtv.ui.theme.TextPrimary
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Star
 import io.github.flavyu22.movietorrentsearchtv.config.RemoteHosts
 import io.github.flavyu22.movietorrentsearchtv.util.RemoteUrlPolicy
 
@@ -135,20 +149,20 @@ fun NetflixHeaderButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = when {
                 isFocused -> Color.White
-                active    -> Color(0xFF444444)
-                else      -> Color(0xFF222222).copy(alpha = 0.5f)
+                active    -> SoftBlue.copy(alpha = 0.22f)
+                else      -> Surface2
             }
         ),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
         shape = RoundedCornerShape(10.dp),
-        border = if (isFocused) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+        border = if (isFocused) null else BorderStroke(1.dp, Outline),
         elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp, 0.dp)
     ) {
         icon?.let {
             Icon(it, null, modifier = Modifier.size(20.dp), tint = if (isFocused) Color.Black else Color.White)
             Spacer(Modifier.width(10.dp))
         }
-        Text(text, color = if (isFocused) Color.Black else Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Text(text, color = if (isFocused) Color.Black else TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
     }
 }
 
@@ -251,6 +265,7 @@ fun MoviePosterCard(
     year: String? = null,
     genre: String? = null,
     quality: String? = null,
+    rating: Double? = null,
     fallbackTitle: String = "Movie",
     interactionSource: MutableInteractionSource,
     onClick: () -> Unit,
@@ -298,117 +313,174 @@ fun MoviePosterCard(
         }
         .focusable(interactionSource = interactionSource)
 
-    Surface(
-        onClick = onClick,
-        interactionSource = interactionSource,
+    // Outer Surface is the (transparent) focus/click target, exactly as before; the poster
+    // carries the focus ring and the caption below is always visible, so the grid reads
+    // like a catalogue instead of a wall of artwork. Every height here is fixed: focus
+    // never resizes a lazy-grid item.
+    // indication = null: the poster ring is the focus indicator; Surface's default state
+    // layer painted a grey block behind the caption of the focused card.
+    Box(
         modifier = tvFocusable
             .fillMaxWidth()
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
             .semantics(mergeDescendants = true) {
                 contentDescription = accessibilityDescription
-            }
-            // FOCUS SIMPLU: doar border alb (fără glow dublu — mai rapid pe TV-uri
-            // slabe). Borderul este desenat de Surface, deci un singur draw pass.
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-                clip = true
-                shape = MoviePosterShape
             },
-        shape = MoviePosterShape,
-        color = Color(0xFF111111),
-        border = BorderStroke(
-            width = if (isFocused) 3.dp else 1.dp,
-            color = if (isFocused) Color.White else Color.White.copy(alpha = 0.08f)
-        ),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp
     ) {
-        Box {
-            Column {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(2f / 3f)
-                        .background(PosterPlaceholderBrush)
-                ) {
-                    if (!imageLoadingError && hasPoster) {
-                        AsyncImage(
-                            model = imageRequest,
-                            contentDescription = title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                            onError = { imageLoadingError = true }
-                        )
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        clip = true
+                        shape = MoviePosterShape
                     }
+                    .background(PosterPlaceholderBrush)
+            ) {
+                if (!imageLoadingError && hasPoster) {
+                    AsyncImage(
+                        model = imageRequest,
+                        contentDescription = title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                        onError = { imageLoadingError = true }
+                    )
+                }
 
-                    if (imageLoadingError || !hasPoster) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.fillMaxSize().padding(12.dp)
-                        ) {
-                            Text("📽️", fontSize = 32.sp, modifier = Modifier.graphicsLayer { alpha = 0.5f })
-                            Spacer(Modifier.height(8.dp))
-                            if (!title.isNullOrBlank()) {
-                                Text(
-                                    title,
-                                    color = Color.White.copy(alpha = 0.8f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                if (imageLoadingError || !hasPoster) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.fillMaxSize().padding(14.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Movie,
+                            contentDescription = null,
+                            tint = TextMuted,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        if (!title.isNullOrBlank()) {
+                            Text(
+                                title,
+                                color = Grey,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        // A focus change must never resize a lazy-grid item. The old variable
-                        // height invalidated the whole grid layout on every D-pad movement.
-                        .height(30.dp)
-                        .drawBehind {
-                            drawRect(brush = PosterFooterBrush)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.BottomStart,
-                ) {
-                    if (!title.isNullOrBlank()) {
-                        Text(
-                            title,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.drawWithContent {
-                                if (isFocused) drawContent()
-                            },
-                        )
-                    }
+                // Discreet overlays: the content type only when it is NOT the default
+                // (a "MOVIE" stamp on every card was noise). No quality pill: only some catalogue
+                // sources ship torrents with the film, so it appeared on random cards only.
+                if (isSeries && label.isNotEmpty()) {
+                    PosterPill(
+                        text = label.uppercase(),
+                        textColor = SoftBlue,
+                        modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
+                    )
                 }
+
+                // Focus ring drawn inside the clipped poster: one stroke, no offscreen layer.
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .border(
+                            if (isFocused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Outline),
+                            MoviePosterShape
+                        )
+                )
             }
 
-            // High-End Badge
-            if (label.isNotEmpty()) {
-                Surface(
-                    color = (if (isSeries) SoftBlue else Color(0xFFE50914)).copy(alpha = 0.9f),
-                    shape = RoundedCornerShape(bottomEnd = 8.dp),
-                    modifier = Modifier.align(Alignment.TopStart)
+            // Caption: title + "year · genre" + rating. Fixed line heights.
+            Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp, start = 2.dp, end = 2.dp)) {
+                Text(
+                    text = title?.takeIf(String::isNotBlank) ?: fallbackTitle,
+                    color = if (isFocused) Color.White else TextPrimary.copy(alpha = 0.88f),
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = if (isFocused) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.height(16.dp).padding(top = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val meta = listOfNotNull(
+                        year?.takeIf(String::isNotBlank),
+                        genre?.takeIf(String::isNotBlank),
+                    ).joinToString(" · ")
                     Text(
-                        text = label.uppercase(),
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Black,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        text = meta,
+                        color = Grey,
+                        fontSize = 12.sp,
+                        lineHeight = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    rating?.takeIf { it > 0.0 }?.let { r ->
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            Icons.Default.Star,
+                            contentDescription = null,
+                            tint = RatingGold,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = String.format(java.util.Locale.US, "%.1f", r),
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+/** Small translucent label laid over artwork (series marker, release quality). */
+@Composable
+private fun PosterPill(text: String, textColor: Color, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            color = textColor,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp,
+        )
+    }
+}
+
+/** "2160p x265" -> "4K", "1080p" -> "1080p"; anything else is not worth a pill. */
+internal fun qualityShortLabel(quality: String?): String? {
+    val q = quality?.lowercase() ?: return null
+    return when {
+        q.contains("2160") || q.contains("4k") || q.contains("uhd") -> "4K"
+        q.contains("1080") -> "1080p"
+        q.contains("720") -> "720p"
+        else -> null
     }
 }
 
@@ -449,31 +521,6 @@ fun CenteredLoadingIndicator(
             Text(message, color = color,
                  fontWeight = FontWeight.Bold, fontSize = 12.sp, letterSpacing = 2.sp)
         }
-    }
-}
-
-@Composable
-fun TorrserverErrorBanner(message: String, modifier: Modifier = Modifier) {
-    Surface(
-        color = Color(0xFFFF5252).copy(alpha = 0.15f),
-        shape = RoundedCornerShape(8.dp),
-        modifier = modifier.semantics {
-            liveRegion = LiveRegionMode.Assertive
-            contentDescription = message
-        }
-    ) {
-        Text(
-            text = "⚠️ $message",
-            color = Color(0xFFFF8A80),
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            // The message embeds a raw exception detail ("Torrserver: %s"), so it can be
-            // arbitrarily long. Two lines inside the pane width, then ellipsis - without
-            // this the banner sized itself to the text and ran off the right edge.
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-        )
     }
 }
 
@@ -561,30 +608,44 @@ fun NetflixDialogButton(
 }
 
 // ─── Quality Badge (MovieDetails) ───────────────────────────────────────────
+/** "1080P" → "1080p": compiled once instead of on every badge composition. */
+private val RESOLUTION_SUFFIX = Regex("(?i)(\\d{3,4})P\\b")
+
 @Composable
-fun QualityBadge(quality: String, isFocused: Boolean) {
-    val color = when (quality.uppercase()) {
-        "4K", "UHD" -> Color(0xFFE50914)
-        "1080P", "FHD" -> SoftBlue
-        "720P", "HD" -> Color(0xFF4CAF50)
-        else -> Color.Gray
+fun QualityBadge(quality: String) {
+    // Colour follows the resolution, whatever codec suffix the release carries
+    // ("2160p x265", "1080p", "720p WEBRip"); the old exact-match lookup left most
+    // releases grey and the badge colours looked random.
+    //
+    // Colour and display text depend on `quality` alone, so both are remembered per value.
+    // The badge sits in every torrent row and the row recomposes on each D-pad focus move;
+    // previously every such pass lowercased the label and compiled a fresh Regex. The badge
+    // no longer takes the row's focus flag (it never used it), so Compose skips it entirely
+    // when only focus changes.
+    val color = remember(quality) {
+        when (qualityShortLabel(quality)) {
+            "4K" -> Quality4K
+            "1080p" -> Quality1080
+            "720p" -> Quality720
+            else -> Grey
+        }
     }
-    
+    val label = remember(quality) { quality.replace(RESOLUTION_SUFFIX, "$1p") }
+
     // Compact by design: the badge sits in the torrent row's meta line, so its line box is
     // pinned to 11sp. Without it the badge inherits the theme's 24sp line height and alone
     // inflates every row to 57dp, which is what kept the 6th magnet link off-screen.
-    Surface(
-        color = if (isFocused) Color.White else color.copy(alpha = 0.2f),
-        shape = RoundedCornerShape(4.dp),
-        border = if (isFocused) null else BorderStroke(1.dp, color.copy(alpha = 0.5f))
+    Box(
+        modifier = Modifier
+            .background(color.copy(alpha = 0.16f), RoundedCornerShape(5.dp))
+            .padding(horizontal = 7.dp, vertical = 2.dp)
     ) {
         Text(
-            text = quality.uppercase(),
-            color = if (isFocused) Color.Black else color,
-            fontSize = 10.sp,
-            lineHeight = 11.sp,
-            fontWeight = FontWeight.Black,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+            text = label,
+            color = color,
+            fontSize = 11.sp,
+            lineHeight = 12.sp,
+            fontWeight = FontWeight.Bold,
         )
     }
 }

@@ -2,7 +2,9 @@ package io.github.flavyu22.movietorrentsearchtv.config
 
 /** One Kotlin source of truth for public service endpoints and host allow-lists. */
 object RemoteHosts {
-    const val YTS_API_BASE_URL = "https://yts.gg/api/v2/"
+    // The YTS API itself announces this as its new base URL (2026-11); the yts.* mirrors below
+    // now only 301-redirect to yts.pw.
+    const val YTS_API_BASE_URL = "https://movies-api.accel.li/api/v2/"
     const val TMDB_API_BASE_URL = "https://api.themoviedb.org/3/"
 
     /** Secondary multilingual metadata source; keyless public API. */
@@ -31,21 +33,28 @@ object RemoteHosts {
     const val TORRSERVER_RELEASES_API_URL =
         "https://api.github.com/repos/YouROK/TorrServer/releases/latest"
     const val EZTV_SITE_URL = "https://eztvx.to"
+
+    /** Keyless JSON listing (`/get-posts/…:format:json/`), verified live 2026-11-26. */
+    const val THERARBG_SITE_URL = "https://therarbg.to"
     const val EZTV_API_URL = "$EZTV_SITE_URL/api/get-torrents"
 
     val ytsMirrorBaseUrls: List<String> = listOf(
         // Verified live 2026-08 (each answers /api/v2/list_movies.json with status=ok).
         // Removed as dead: yts.mx / ytx.bz (NXDOMAIN), yts.pm (404), yts.lu and
         // www12.yts-official.to (serve an HTML shell instead of the JSON API).
+        // Re-verified 2026-11-18: only movies-api.accel.li and yts.pw answer with JSON;
+        // yts.gg / yts.lt / yts.bz / yts.ag 301-redirect to yts.pw and stay as fallbacks.
+        "https://movies-api.accel.li",
+        "https://yts.pw",
         "https://yts.gg",
         "https://yts.lt",
-        "https://movies-api.accel.li",
         "https://yts.bz",
         "https://yts.ag",
     )
 
     val ytsHostSuffixes: Set<String> = setOf(
-        "yts.gg", "yts.bz", "yts.lt", "yts.ag", "accel.li",
+        // yts.pw also covers img.yts.pw, where the current API serves every cover image.
+        "yts.gg", "yts.bz", "yts.lt", "yts.ag", "accel.li", "yts.pw",
     )
 
     val eztvLinkHostSuffixes: Set<String> = setOf("eztvx.to", "eztv.re", "zoink.ch")

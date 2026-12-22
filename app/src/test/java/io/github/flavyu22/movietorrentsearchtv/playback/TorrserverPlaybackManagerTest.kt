@@ -1,6 +1,7 @@
 package io.github.flavyu22.movietorrentsearchtv.playback
 
 import com.google.gson.JsonParser
+import io.github.flavyu22.movietorrentsearchtv.repository.TorrserverCredentials
 import java.io.BufferedInputStream
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
@@ -119,6 +120,126 @@ class TorrserverPlaybackManagerTest {
     }
 
     @Test
+    fun playsTheEpisodeNamedByTheTitleInsteadOfTheLargestFile() = runBlocking {
+        val hash = "abababababababababababababababababababab"
+        TestHttpServer(
+            listOf(
+                200 to """{"hash":"$hash"}""",
+                200 to """{
+                    "file_stats":[
+                        {"id":1,"path":"Show/Show.S02E04.mkv","length":2147483648},
+                        {"id":2,"path":"Show/Show.S02E05.mkv","length":41943040}
+                    ]
+                }""".trimIndent(),
+                401 to "{}",
+                200 to "{}"
+            )
+        ).use { server ->
+            val result = TorrserverPlaybackManager(server.baseUrl, OkHttpClient.Builder().build())
+                .resolveStream("magnet:?xt=urn:btih:$hash", "Show S02E05 1080p")
+
+            assertTrue("result=$result", result is PlaybackResult.Stream)
+            assertTrue((result as PlaybackResult.Stream).url.contains("index=2"))
+        }
+    }
+
+    @Test
+    fun asksForTheEpisodeOfASeasonPackAndPlaysTheChosenOne() = runBlocking {
+        val hash = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        val files = 200 to """{
+            "file_stats":[
+                {"id":1,"path":"Show/Show.S01E10.mkv","length":2147483648},
+                {"id":2,"path":"Show/Show.S01E02.mkv","length":41943040},
+                {"id":3,"path":"Show/Sample/show.sample.mkv","length":31943040}
+            ]
+        }""".trimIndent()
+        TestHttpServer(
+            listOf(
+                200 to """{"hash":"$hash"}""", files,
+                200 to """{"hash":"$hash"}""", files, 401 to "{}", 200 to "{}"
+            )
+        ).use { server ->
+            val manager = TorrserverPlaybackManager(server.baseUrl, OkHttpClient.Builder().build())
+            val magnet = "magnet:?xt=urn:btih:$hash"
+
+            val choice = manager.resolveStream(magnet, "Show S01 1080p", isSeries = true)
+            assertEquals(listOf(2, 1), (choice as PlaybackResult.ChooseFile).files.map { it.id })
+
+            val result = manager.resolveStream(magnet, "Show S01 1080p", isSeries = true, fileId = 2)
+            assertTrue("result=$result", result is PlaybackResult.Stream)
+            assertTrue((result as PlaybackResult.Stream).url.contains("index=2"))
+            assertEquals("Show.S01E02", result.title)
+        }
+    }
+
+    @Test
+    fun sendsTheLoginToTheServerButNeverToThePlayer() = runBlocking {
+        val hash = "efefefefefefefefefefefefefefefefefefefef"
+        TestHttpServer(
+            listOf(
+                200 to """{"hash":"$hash"}""",
+                200 to """{"file_stats":[{"id":1,"path":"Film.mkv","length":734003200}]}""",
+                401 to "{}",
+                200 to "{}"
+            )
+        ).use { server ->
+            val login = TorrserverCredentials.Login("user", "p\u0103rola").authorization()
+            val result = TorrserverPlaybackManager(
+                server.baseUrl, OkHttpClient.Builder().build(), login
+            ).resolveStream("magnet:?xt=urn:btih:$hash", "Film")
+
+            assertTrue("result=$result", result is PlaybackResult.Stream)
+            assertFalse((result as PlaybackResult.Stream).url.contains("user"))
+            assertTrue(server.authorizations.all { it == login })
+        }
+    }
+
+    @Test
+    fun namesTheReasonOfAFailure() = runBlocking {
+        val hash = "acacacacacacacacacacacacacacacacacacacac"
+        suspend fun reasonFor(vararg responses: Pair<Int, String>): PlaybackFailure =
+            TestHttpServer(responses.toList()).use { server ->
+                val result =
+                    TorrserverPlaybackManager(server.baseUrl, OkHttpClient.Builder().build())
+                        .resolveStream("magnet:?xt=urn:btih:$hash", "Film")
+                (result as PlaybackResult.Failed).reason
+            }
+
+        assertEquals(PlaybackFailure.AUTH_REQUIRED, reasonFor(401 to ""))
+        assertEquals(PlaybackFailure.SERVER_ERROR, reasonFor(500 to ""))
+        assertEquals(
+            PlaybackFailure.NO_VIDEO_FILE,
+            reasonFor(
+                200 to """{"hash":"$hash"}""",
+                200 to """{"file_stats":[{"id":1,"path":"setup.exe","length":734003200}]}"""
+            )
+        )
+        val closedPort = ServerSocket(0).use { it.localPort }
+        assertEquals(
+            PlaybackResult.Failed(PlaybackFailure.SERVER_UNREACHABLE),
+            TorrserverPlaybackManager("http://127.0.0.1:$closedPort")
+                .resolveStream("magnet:?xt=urn:btih:$hash", "Film")
+        )
+    }
+
+    @Test
+    fun aRangeInTheTitleIsNotOneEpisode() {
+        assertEquals(2 to 5, EpisodeFileMatcher.parseSingle("Show S02E05-720p"))
+        assertEquals(2 to 5, EpisodeFileMatcher.parseSingle("Show.S02E05.1080p.WEB"))
+        assertNull(EpisodeFileMatcher.parseSingle("Show S01E01-E10 1080p"))
+        assertNull(EpisodeFileMatcher.parseSingle("Show S01E01-10"))
+        assertNull(EpisodeFileMatcher.parseSingle("Show S01E01E02"))
+    }
+
+    @Test
+    fun readsEpisodesWithoutMistakingCodecsForThem() {
+        assertEquals(2 to 5, EpisodeFileMatcher.parse("Show.s02.e05.mkv"))
+        assertEquals(1 to 7, EpisodeFileMatcher.parse("Show 1x07.avi"))
+        assertNull(EpisodeFileMatcher.parse("Show S02 DDP5.1x264"))
+        assertNull(EpisodeFileMatcher.parse("Show.1920x1080.mkv"))
+    }
+
+    @Test
     fun warmupBudgetNeverPushesResolvePastItsOuterTimeout() {
         val capMs = 30_000L
         val marginMs = 2_000L
@@ -159,7 +280,7 @@ class TorrserverPlaybackManagerTest {
     }
 
     @Test
-    fun returnsFallbackInsteadOfGuessingFileZero() = runBlocking {
+    fun reportsAServerErrorInsteadOfGuessingFileZero() = runBlocking {
         val hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         TestHttpServer(
             listOf(
@@ -173,7 +294,7 @@ class TorrserverPlaybackManagerTest {
             )
                 .resolveStream("magnet:?xt=urn:btih:$hash", "Example")
 
-            assertTrue(result is PlaybackResult.Fallback)
+            assertEquals(PlaybackResult.Failed(PlaybackFailure.SERVER_ERROR), result)
             assertFalse(server.paths.any { it == "/settings" })
         }
     }
@@ -204,6 +325,8 @@ class TorrserverPlaybackManagerTest {
     ) : AutoCloseable {
         private val socket = ServerSocket(0)
         val paths: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val authorizations: MutableList<String?> =
+            Collections.synchronizedList(mutableListOf())
         val bodies: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val baseUrl = "http://127.0.0.1:${socket.localPort}"
         private val worker = thread(isDaemon = true, name = "torrserver-test") {
@@ -214,13 +337,18 @@ class TorrserverPlaybackManagerTest {
                     val requestLine = readAsciiLine(input)
                     paths += requestLine.split(' ').getOrElse(1) { "" }
                     var contentLength = 0
+                    var authorization: String? = null
                     while (true) {
                         val header = readAsciiLine(input)
                         if (header.isEmpty()) break
+                        if (header.startsWith("Authorization:", ignoreCase = true)) {
+                            authorization = header.substringAfter(':').trim()
+                        }
                         if (header.startsWith("Content-Length:", ignoreCase = true)) {
                             contentLength = header.substringAfter(':').trim().toInt()
                         }
                     }
+                    authorizations += authorization
                     val requestBody = ByteArray(contentLength)
                     var offset = 0
                     while (offset < requestBody.size) {

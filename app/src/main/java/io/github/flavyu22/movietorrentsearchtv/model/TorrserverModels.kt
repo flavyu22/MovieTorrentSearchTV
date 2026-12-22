@@ -23,6 +23,8 @@ data class DiscoveredServer(
 data class TorrserverStatus(
     val version: String = "",
     val isRunning: Boolean = false,
-    val torrentsCount: Int = 0
+    val torrentsCount: Int = 0,
+    /** The server wants a login, or rejected the one it was given. */
+    val authRequired: Boolean = false,
 )
 

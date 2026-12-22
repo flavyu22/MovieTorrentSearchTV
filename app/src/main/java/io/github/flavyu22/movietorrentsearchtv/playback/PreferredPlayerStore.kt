@@ -30,12 +30,11 @@ object PreferredPlayerStore {
 
     fun save(context: Context, component: ComponentName, type: String) {
         val key = if (type == TYPE_MAGNET) PREFERRED_MAGNET_KEY else PREFERRED_VIDEO_KEY
-        preferences(context).edit {
+        preferences(context).edit(commit = true) {
             putString(key, component.flattenToString())
             // commit() (not apply()) is deliberate: this runs from a BroadcastReceiver, and an
             // in-flight apply() write can be lost if the process is killed right after onReceive
             // returns, which would silently drop the user's player selection.
-            commit()
         }
     }
 

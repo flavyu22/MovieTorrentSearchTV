@@ -17,6 +17,10 @@ data class Movie(
      * providers and when matching their results; it is never shown in the UI.
      */
     val localizedTitle: String? = null,
+    /** English title from TMDB. Search and matching only, never shown; see `TmdbTitleEnricher`. */
+    val englishTitle: String? = null,
+    /** US/GB alternative titles ("…Philosopher's Stone"). Matching only, never queried. */
+    val alternativeTitles: List<String>? = null,
     @SerializedName("imdb_code") val imdbCode: String?,
     @SerializedName("small_cover_image") val posterPath: String?,
     @SerializedName("medium_cover_image") val mediumPosterPath: String?,
@@ -120,10 +124,36 @@ data class TmdbSeries(
     @SerializedName("first_air_date", alternate = ["release_date"]) val firstAirDate: String?,
     @SerializedName("vote_average") val voteAverage: Double?,
     @SerializedName("overview") val overview: String?,
-    @SerializedName("genre_ids") val genreIds: List<Int>?
+    @SerializedName("genre_ids") val genreIds: List<Int>?,
+    /** Votes and popularity only order search results; see `CatalogueSearchRanking`. */
+    @SerializedName("vote_count") val voteCount: Int? = null,
+    @SerializedName("popularity") val popularity: Double? = null,
 )
 
 @Immutable
 data class TmdbExternalIds(
     @SerializedName("imdb_id") val imdbId: String?
+)
+
+/** TMDB details with `append_to_response=external_ids,alternative_titles`. */
+@Immutable
+data class TmdbTitleDetails(
+    /** Movies use `title`, series use `name`. */
+    val title: String? = null,
+    val name: String? = null,
+    @SerializedName("external_ids") val externalIds: TmdbExternalIds? = null,
+    @SerializedName("alternative_titles") val alternativeTitles: TmdbAlternativeTitles? = null,
+)
+
+/** Movies answer with `titles`, series with `results`. */
+@Immutable
+data class TmdbAlternativeTitles(
+    val titles: List<TmdbAlternativeTitle>? = null,
+    val results: List<TmdbAlternativeTitle>? = null,
+)
+
+@Immutable
+data class TmdbAlternativeTitle(
+    @SerializedName("iso_3166_1") val country: String? = null,
+    val title: String? = null,
 )

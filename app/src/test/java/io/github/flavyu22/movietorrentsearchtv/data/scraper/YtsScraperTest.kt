@@ -31,14 +31,14 @@ class YtsScraperTest {
 
     /**
      * Stands in for the live endpoint. Keyed by query_term because `firstSuccessfulMirror`
-     * races every mirror concurrently, so one logical attempt fans out into several
+     * may ask several mirrors, so one logical attempt can fan out into several
      * requests; [seen] therefore records distinct terms, in the order they were first tried.
      */
     private fun clientReturning(
         responses: Map<String, String>,
         seen: MutableSet<String>
     ) = OkHttpClient.Builder().addInterceptor { chain ->
-        // Every configured mirror is queried concurrently by firstSuccessfulMirror, so the
+        // Mirrors can overlap in firstSuccessfulMirror, so the
         // recorder must be synchronized; a plain HashSet would race and lose entries.
         val term = chain.request().url.queryParameter("query_term").orEmpty()
         synchronized(seen) { seen += term }
@@ -81,6 +81,8 @@ class YtsScraperTest {
         assertEquals(1, rows.size)
         assertEquals(listOf("Dune Part Two 2024", "Dune Part Two"), seen.toList())
         assertEquals("YTS", rows.single().source)
+        // Spaces in the magnet display name are %20, never the form-encoding "+".
+        assertTrue(rows.single().magnetUrl.contains("dn=") && !rows.single().magnetUrl.contains('+'))
     }
 
     @Test fun noFallbackRequestWhenTheFirstQueryReturnsRows() = runBlocking {

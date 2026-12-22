@@ -7,7 +7,6 @@ import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.Locale
 
 /** Public API: https://bitsearch.eu/api (requests are subject to its public quota). */
@@ -47,7 +46,7 @@ class BitSearchScraper(private val client: OkHttpClient) : TorrentScraper {
             if (!HASH.matches(hash) || title.isBlank()) return@mapNotNull null
             val episode = extractSeasonEpisode(title)
             UnifiedTorrent(infoHash = hash, title = title,
-                magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$hash&dn=${URLEncoder.encode(title, "UTF-8")}"),
+                magnetUrl = enhanceMagnet("magnet:?xt=urn:btih:$hash&dn=${encodeMagnetName(title)}"),
                 size = normalizeSize(row.optLong("size", 0).coerceAtLeast(0).toString()),
                 seeds = row.optInt("seeders", 0).coerceAtLeast(0),
                 peers = row.optInt("leechers", 0).coerceAtLeast(0),

@@ -23,8 +23,8 @@ class PirateBayScraper(private val client: OkHttpClient) : TorrentScraper {
     ): List<UnifiedTorrent> {
         if (query.isBlank()) return emptyList()
         val categoryCode = when (category) {
-            TorrentSource.Category.MOVIES -> "201"
-            TorrentSource.Category.TV_SHOWS -> "205"
+            TorrentSource.Category.MOVIES -> MOVIE_CATEGORIES
+            TorrentSource.Category.TV_SHOWS -> TV_CATEGORIES
             else -> "0"
         }
         val encodedQuery = URLEncoder.encode(query.trim(), Charsets.UTF_8.name())
@@ -59,7 +59,7 @@ class PirateBayScraper(private val client: OkHttpClient) : TorrentScraper {
                 .take(MAX_TORRENT_TITLE_CHARS)
                 .takeIf(String::isNotEmpty)
                 ?: continue
-            val encodedName = URLEncoder.encode(name, Charsets.UTF_8.name())
+            val encodedName = encodeMagnetName(name)
             val added = item.optString("added")
                 .trim()
                 .take(MAX_SOURCE_VALUE_CHARS)
@@ -83,6 +83,10 @@ class PirateBayScraper(private val client: OkHttpClient) : TorrentScraper {
     }
 
     private companion object {
+        // Plain, HD and UHD. TPB files 1080p and 2160p releases outside the base category, so
+        // "201"/"205" alone returned only old SD uploads with a handful of seeders.
+        const val MOVIE_CATEGORIES = "201,207,211"
+        const val TV_CATEGORIES = "205,208,212"
         const val EMPTY_HASH = "0000000000000000000000000000000000000000"
         val INFO_HASH = Regex("[a-f0-9]{40}", RegexOption.IGNORE_CASE)
     }

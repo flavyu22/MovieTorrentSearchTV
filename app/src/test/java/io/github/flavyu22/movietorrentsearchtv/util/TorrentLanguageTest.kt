@@ -35,10 +35,18 @@ class TorrentLanguageTest {
 
     @Test
     fun filterKeepsUntaggedMultiAndMatchingLanguage() {
-        // Untagged international releases always pass.
-        assertTrue(TorrentMatcher.matchesAppLanguage("Inception.2010.1080p.BluRay.x264", "RO"))
-        // Multi-language releases always pass.
+        // Untagged releases are effectively English: kept for English, hidden for others.
+        assertTrue(TorrentMatcher.matchesAppLanguage("Inception.2010.1080p.BluRay.x264", "EN"))
+        assertFalse(TorrentMatcher.matchesAppLanguage("Inception.2010.1080p.BluRay.x264", "RO"))
+        // A MULTi that lists no languages may carry the wanted dub.
         assertTrue(TorrentMatcher.matchesAppLanguage("Movie.2020.MULTi.1080p", "ES"))
+        // A MULTi that lists languages passes only when the wanted one is listed...
+        assertTrue(TorrentMatcher.matchesAppLanguage("Movie.2026.1080p.ITA-ENG.MULTI.WEBRip", "IT"))
+        assertFalse(TorrentMatcher.matchesAppLanguage("Movie.2026.1080p.MULTi.LAT.FRE.GER", "RO"))
+        // ...except for English, where a MULTi keeps the original audio.
+        assertTrue(TorrentMatcher.matchesAppLanguage("Movie.2026.1080p.MULTi.LAT.FRE.GER", "EN"))
+        // Romanian subtitles count as Romanian.
+        assertTrue(TorrentMatcher.matchesAppLanguage("Film.2021.1080p.WEB-DL.RoSub", "RO"))
         // Matching language passes (case-insensitive).
         assertTrue(TorrentMatcher.matchesAppLanguage("Film.2022.Romana.720p", "RO"))
         assertTrue(TorrentMatcher.matchesAppLanguage("Movie.2022.ITA.1080p", "IT"))
@@ -47,5 +55,13 @@ class TorrentLanguageTest {
         assertFalse(TorrentMatcher.matchesAppLanguage("Film.2020.TRUEFRENCH.1080p", "EN"))
         // Blank app language disables the filter.
         assertTrue(TorrentMatcher.matchesAppLanguage("Movie.2022.ITA.1080p", ""))
+    }
+
+    @Test
+    fun titleWordsBeforeTheYearAreNotLanguageTags() {
+        // "It" is the film, not Italian; "El" is the film, not Greek.
+        assertTrue(TorrentMatcher.matchesAppLanguage("It.2017.1080p.BluRay.x264", "EN"))
+        assertTrue(TorrentMatcher.matchesAppLanguage("El Camino 2019 1080p WEBRip", "EN"))
+        assertFalse(TorrentMatcher.matchesAppLanguage("It.2017.1080p.BluRay.x264", "IT"))
     }
 }

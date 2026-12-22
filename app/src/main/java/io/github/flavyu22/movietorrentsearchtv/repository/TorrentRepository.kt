@@ -29,9 +29,14 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class TorrentRepository(context: Context) {
-    private val resources = sharedResources(
-        MultiSourceScraper(NetworkManager.getOkHttpClient(context.applicationContext))
+class TorrentRepository internal constructor(private val resources: SharedResources) {
+    // The scraper set is process-wide; the factory only runs for the very first repository.
+    // It used to be built eagerly for every instance (one per details screen) and then
+    // thrown away because the shared one already existed.
+    constructor(context: Context) : this(
+        sharedResources {
+            MultiSourceScraper(NetworkManager.getOkHttpClient(context.applicationContext))
+        },
     )
 
     fun getScrapersCount(): Int = resources.scraper.scrapers.size
@@ -45,7 +50,8 @@ class TorrentRepository(context: Context) {
         year: Int?,
         imdbId: String?,
         isSeries: Boolean = false
-    ): Boolean = resources.getCached(cacheKey(movieTitle, year, imdbId, isSeries)) != null
+    ): Boolean = resources.getCached(cacheKey(movieTitle, year, imdbId, isSeries))
+        ?.pending?.isEmpty() == true
 
     fun searchMovieTorrentsFlow(
         movieTitle: String,
@@ -55,19 +61,19 @@ class TorrentRepository(context: Context) {
         forceRefresh: Boolean = false
     ): Flow<SourceSearchResult> = flow {
         val key = cacheKey(movieTitle, year, imdbId, isSeries)
+        var cached: CachedSearch? = null
         if (!forceRefresh) {
-            resources.getCached(key)?.let { cached ->
-                cached.forEach { emit(it) }
-                return@flow
-            }
+            cached = resources.getCached(key)
+            cached?.outcomes?.forEach { emit(it) }
+            if (cached != null && cached.pending.isEmpty()) return@flow
         } else {
             resources.invalidate(key)
         }
+        // Only the sources still missing from a partial answer are asked again.
+        val plan = searchPlan(movieTitle, year, imdbId, isSeries, only = cached?.pending)
 
         val activeKey = if (forceRefresh) "$key#refresh-${FORCE_SEQUENCE.incrementAndGet()}" else key
-        val active = resources.getOrStart(activeKey, key) {
-            buildNetworkFlow(movieTitle, year, imdbId, isSeries)
-        }
+        val active = resources.getOrStart(activeKey, key, cached, plan)
         emitAll(
             active.events
                 .takeWhile { it is SearchEvent.Result }
@@ -126,12 +132,13 @@ class TorrentRepository(context: Context) {
         }
     }
 
-    private fun buildNetworkFlow(
+    private fun searchPlan(
         movieTitle: String,
         year: Int?,
         imdbId: String?,
-        isSeries: Boolean
-    ): Flow<SourceSearchResult> {
+        isSeries: Boolean,
+        only: Set<String>?,
+    ): SearchPlan {
         val category = if (isSeries) TorrentSource.Category.TV_SHOWS else TorrentSource.Category.MOVIES
         val titleQuery = buildString {
             append(movieTitle.trim())
@@ -142,25 +149,32 @@ class TorrentRepository(context: Context) {
             }
         }.trim()
 
+        val eligible = resources.scraper.eligibleScrapers(category)
+            .map { it.source.name }
+            .filter { only == null || it in only }
+            .toSet()
+        val expected = eligible.associateWithTo(HashMap()) { 0 }
         val flows = buildList {
-            if (!imdbId.isNullOrBlank()) {
+            val imdbSources = eligible intersect IMDB_AWARE_SOURCES
+            if (!imdbId.isNullOrBlank() && imdbSources.isNotEmpty()) {
                 // Only providers with a real IMDb-keyed lookup get the "tt…" query.
                 // Plain-text indexes like TorrentsCSV can't match a tt-id and
                 // only burn their search timeout on every detail view, interfering with
                 // the title query that actually serves their results.
-                add(resources.scraper.searchByImdbFlow(imdbId, category, IMDB_AWARE_SOURCES))
+                add(resources.scraper.searchByImdbFlow(imdbId, category, imdbSources))
+                imdbSources.forEach { expected.merge(it, 1, Int::plus) }
             }
-            if (titleQuery.isNotBlank()) add(resources.scraper.searchAllFlow(titleQuery, category))
+            if (titleQuery.isNotBlank() && eligible.isNotEmpty()) {
+                add(resources.scraper.searchAllFlow(titleQuery, category, eligible))
+                eligible.forEach { expected.merge(it, 1, Int::plus) }
+            }
         }
-        return when (flows.size) {
-            0 -> flow {
-                resources.scraper.eligibleScrapers(category).forEach {
-                    emit(SourceSearchResult(it.source.name, emptyList()))
-                }
-            }
+        val requests = when (flows.size) {
+            0 -> flow { eligible.forEach { emit(SourceSearchResult(it, emptyList())) } }
             1 -> flows.first()
             else -> merge(*flows.toTypedArray())
         }
+        return SearchPlan(requests, expected)
     }
 
     private fun cacheKey(
@@ -206,19 +220,19 @@ class TorrentRepository(context: Context) {
         return if (a.qualityScore >= b.qualityScore) a else b
     }
 
-    private class SharedResources(val scraper: MultiSourceScraper) {
+    internal class SharedResources(val scraper: MultiSourceScraper) {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val cache = ConcurrentHashMap<String, CacheEntry>()
+        private val cache = ConcurrentHashMap<String, CachedSearch>()
         private val active = ConcurrentHashMap<String, ActiveSearch>()
         private val creationLock = Any()
 
-        fun getCached(key: String): List<SourceSearchResult>? {
+        fun getCached(key: String): CachedSearch? {
             val entry = cache[key] ?: return null
             if (System.currentTimeMillis() - entry.timestamp > CACHE_EXPIRATION_MS) {
                 cache.remove(key, entry)
                 return null
             }
-            return entry.data
+            return entry
         }
 
         fun invalidate(key: String) {
@@ -228,7 +242,8 @@ class TorrentRepository(context: Context) {
         fun getOrStart(
             activeKey: String,
             cacheKey: String,
-            producer: () -> Flow<SourceSearchResult>
+            previous: CachedSearch?,
+            plan: SearchPlan,
         ): ActiveSearch = synchronized(creationLock) {
             active[activeKey]?.let { return@synchronized it }
 
@@ -238,16 +253,10 @@ class TorrentRepository(context: Context) {
             val outcomes = mutableListOf<SourceSearchResult>()
 
             val producerJob = scope.launch {
-                var completedNormally = false
                 try {
-                    producer().collect { outcome ->
+                    plan.requests.collect { outcome ->
                         outcomes += outcome
                         events.emit(SearchEvent.Result(outcome))
-                    }
-                    completedNormally = true
-                    if (outcomes.all(SourceSearchResult::isSuccessful)) {
-                        cache[cacheKey] = CacheEntry(outcomes.toList())
-                        trimCache()
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -258,7 +267,14 @@ class TorrentRepository(context: Context) {
                         )
                     )
                 } finally {
-                    if (!completedNormally) cache.remove(cacheKey)
+                    // Also reached when the user leaves early: what was found is kept, and
+                    // the unanswered sources stay pending.
+                    CachedSearch.combine(
+                        previous, outcomes, plan.expected, System.currentTimeMillis(),
+                    )?.let {
+                        cache[cacheKey] = it
+                        trimCache()
+                    }
                     active.remove(activeKey, holder)
                     withContext(NonCancellable) { events.emit(SearchEvent.Complete) }
                 }
@@ -282,19 +298,20 @@ class TorrentRepository(context: Context) {
         }
     }
 
-    private class ActiveSearch(val events: MutableSharedFlow<SearchEvent>) {
+    internal class ActiveSearch(val events: MutableSharedFlow<SearchEvent>) {
         var producerJob: Job? = null
         var monitorJob: Job? = null
     }
 
-    private sealed interface SearchEvent {
+    internal sealed interface SearchEvent {
         data class Result(val outcome: SourceSearchResult) : SearchEvent
         data object Complete : SearchEvent
     }
 
-    private data class CacheEntry(
-        val data: List<SourceSearchResult>,
-        val timestamp: Long = System.currentTimeMillis()
+    /** [expected]: how many answers each asked source owes. */
+    internal class SearchPlan(
+        val requests: Flow<SourceSearchResult>,
+        val expected: Map<String, Int>,
     )
 
     private companion object {
@@ -309,14 +326,15 @@ class TorrentRepository(context: Context) {
         // YTS query_term=tt…, EZTV api imdb_id, TPB q.php tt…, Solid full-text on the id,
         // TorrentsCSV is a title-only index, served by the
         // title flow.
-        internal val IMDB_AWARE_SOURCES = setOf("YTS", "EZTV", "TPB", "Solid")
+        // TheRARBG matches a tt-id keyword against each release's own IMDb field.
+        internal val IMDB_AWARE_SOURCES = setOf("YTS", "EZTV", "TPB", "Solid", "TheRARBG")
 
         @Volatile
         private var INSTANCE: SharedResources? = null
 
-        fun sharedResources(scraper: MultiSourceScraper): SharedResources =
+        fun sharedResources(scraperFactory: () -> MultiSourceScraper): SharedResources =
             INSTANCE ?: synchronized(this) {
-                INSTANCE ?: SharedResources(scraper).also { INSTANCE = it }
+                INSTANCE ?: SharedResources(scraperFactory()).also { INSTANCE = it }
             }
     }
 }

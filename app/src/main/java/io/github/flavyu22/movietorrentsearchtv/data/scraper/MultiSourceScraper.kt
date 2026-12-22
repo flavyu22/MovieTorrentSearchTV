@@ -27,10 +27,13 @@ class MultiSourceScraper(
 ) {
     fun searchAllFlow(
         query: String,
-        category: TorrentSource.Category
+        category: TorrentSource.Category,
+        sourceNames: Set<String> = emptySet(),
     ): Flow<SourceSearchResult> = searchFlow(
         timeoutMs = SEARCH_TIMEOUT_MS,
-        selectedScrapers = eligibleScrapers(category)
+        selectedScrapers = eligibleScrapers(category).filter {
+            sourceNames.isEmpty() || it.source.name in sourceNames
+        }
     ) { scraper ->
         scraper.search(query, category)
     }
@@ -163,8 +166,8 @@ class MultiSourceScraper(
          * not configured" error into the source-error list on every search. The scraper
          * class and its tests are kept; only the unconditional registration is gone.
      *
-     * Net effect: four providers for films (YTS, TPB, Solid, TorrentsCSV) and four for
-     * series (EZTV, TPB, Solid, TorrentsCSV), plus Rutracker when keyed. Each of these
+     * Net effect: five providers for films (YTS, TPB, Solid, TorrentsCSV, TheRARBG) and five
+     * for series (EZTV, TPB, Solid, TorrentsCSV, TheRARBG), plus Rutracker when keyed. Each of these
      * was verified to answer a live query on 2026-10-03.
      */
     fun defaultScrapers(client: OkHttpClient): List<TorrentScraper> = buildList {
@@ -173,6 +176,10 @@ class MultiSourceScraper(
         add(PirateBayScraper(client))
         add(SolidTorrentsScraper(client))
         add(TorrentsCsvScraper(client))
+        // Added 2026-11-26: scene/P2P index with a JSON listing. Unlike the indexes above it
+        // carries many releases TPB does not (34 of 50 new hashes for a sample film), so it
+        // adds results after per-hash dedup instead of only adding requests.
+        add(TheRarbgScraper(client))
         // The canonical Russian tracker (configured separately, see
         // README/TMDB_SETUP_RO.md). Registered only with a key, because unconfigured it
         // throws "API key not configured" on every call.

@@ -20,7 +20,7 @@ class ProviderRecoveryTest {
                     try { awaitCancellation() } finally { cancelled = true }
                 },
                 suspend { started.await(); "healthy" },
-            ))
+            ), hedgeDelayMs = 50)
         }
         assertEquals("healthy", value)
         assertTrue(cancelled)
@@ -33,6 +33,25 @@ class ProviderRecoveryTest {
             suspend { failed.await(); "healthy" },
         ))
         assertEquals("healthy", value)
+    }
+
+    @Test fun healthyMirrorCostsOneRequestAndTheWorkingOneIsRemembered() = runBlocking {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val pool = MirrorPool(listOf("a", "b", "c"), hedgeDelayMs = 5_000)
+        var aIsDown = false
+        suspend fun ask() = pool.fetch { mirror ->
+            asked += mirror
+            if (mirror == "a" && aIsDown) throw IOException("offline")
+            mirror
+        }
+        assertEquals("a", ask())
+        assertEquals(listOf("a"), asked.toList())
+
+        aIsDown = true
+        asked.clear()
+        assertEquals("b", ask()) // a failure starts the next mirror at once
+        assertEquals("b", ask())
+        assertEquals(listOf("a", "b", "b"), asked.toList())
     }
 
     @Test fun validEmptyResultIsASuccess() = runBlocking {

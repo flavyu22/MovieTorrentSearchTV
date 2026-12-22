@@ -5,7 +5,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -16,8 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -31,8 +28,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +52,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.flavyu22.movietorrentsearchtv.model.AppStrings
+import io.github.flavyu22.movietorrentsearchtv.ui.components.TvTextField
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.AlmostBlack
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.Grey
 import io.github.flavyu22.movietorrentsearchtv.ui.theme.SoftBlue
@@ -159,7 +155,7 @@ fun LoginScreen(
                 Spacer(Modifier.height(24.dp))
 
                 // ── Username ──────────────────────────────────────────────
-                LoginTextField(
+                TvTextField(
                     value = username,
                     onValueChange = {
                         username = it.take(64)
@@ -177,7 +173,7 @@ fun LoginScreen(
                 Spacer(Modifier.height(16.dp))
 
                 // ── Password ──────────────────────────────────────────────
-                LoginTextField(
+                TvTextField(
                     value = password,
                     onValueChange = {
                         password = it.take(128)
@@ -209,7 +205,7 @@ fun LoginScreen(
 
                 if (isSetupMode) {
                     Spacer(Modifier.height(16.dp))
-                    LoginTextField(
+                    TvTextField(
                         value = confirmation,
                         onValueChange = {
                             confirmation = it.take(128)
@@ -296,56 +292,6 @@ fun LoginScreen(
             },
         )
     }
-}
-
-// ─── LoginTextField ────────────────────────────────────────────────────────────
-@Composable
-private fun LoginTextField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
-    imeAction: ImeAction,
-    keyboardType: KeyboardType = KeyboardType.Text,
-    onImeAction: () -> Unit,
-    focusRequester: FocusRequester,
-    isError: Boolean = false,
-    visualTransformation: VisualTransformation = VisualTransformation.None,
-    trailingIcon: @Composable (() -> Unit)? = null,
-) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label, color = Grey) },
-        singleLine = true,
-        isError = isError,
-        modifier = Modifier
-            .fillMaxWidth()
-            .focusRequester(focusRequester),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            focusedContainerColor = Color(0xFF1A1A1A),
-            unfocusedContainerColor = Color(0xFF1A1A1A),
-            focusedBorderColor = SoftBlue,
-            unfocusedBorderColor = Color(0xFF333333),
-            errorBorderColor = Color(0xFFE53935),
-        ),
-        visualTransformation = visualTransformation,
-        keyboardOptions = KeyboardOptions(
-            keyboardType = keyboardType,
-            imeAction = imeAction,
-        ),
-        keyboardActions = KeyboardActions(
-            onNext = { onImeAction() },
-            onDone = { onImeAction() },
-        ),
-        leadingIcon = { Icon(leadingIcon, contentDescription = label, tint = Grey) },
-        trailingIcon = trailingIcon,
-        // activăm meniul contextual pentru copy/paste/select all
-        enabled = true,
-        readOnly = false,
-    )
 }
 
 // ─── Buton login cu loading state ─────────────────────────────────────────────

@@ -24,6 +24,19 @@ class UnifiedTorrentTest {
     }
 
     @Test
+    fun plainHdrLabelEarnsTheHdrBonus() {
+        // extractQuality() emits "… HDR", never "HDR10", so the bonus must apply to it.
+        assertTrue(
+            UnifiedTorrent.qualityScoreFor("2160p x265 HDR") >
+                UnifiedTorrent.qualityScoreFor("2160p x265"),
+        )
+        assertEquals(
+            UnifiedTorrent.qualityScoreFor("2160p x265 HDR10"),
+            UnifiedTorrent.qualityScoreFor("2160p x265 HDR"),
+        )
+    }
+
+    @Test
     fun parsesEpochAndStrictUtcDates() {
         assertEquals(1_700_000_000_000L, UnifiedTorrent.parseUploadDateToMillis("1700000000"))
         assertEquals(1_735_776_000_000L, UnifiedTorrent.parseUploadDateToMillis("2025-01-02"))

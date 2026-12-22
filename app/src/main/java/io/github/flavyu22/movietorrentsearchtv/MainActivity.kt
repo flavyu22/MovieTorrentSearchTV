@@ -152,12 +152,17 @@ class MainActivity : ComponentActivity() {
         // Reaplicăm ascunderea barelor când fereastra primește / pierde focusul
         // (de exemplu după un dialog, notificare, etc.). Inset-urile raportează
         // vizibilitatea barelor fără listener-urile deprecated systemUiVisibility.
-        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+        // Un singur Runnable reutilizat: listener-ul este apelat la fiecare pas de inset
+        // (de zeci de ori cât durează animația barelor), iar înainte fiecare apel programa
+        // încă un `hide()` întârziat. Acum cererea anterioară este anulată, deci rămâne
+        // cel mult una în coadă.
+        val decorView = window.decorView
+        val hideSystemBars = Runnable { controller.hide(WindowInsetsCompat.Type.systemBars()) }
+        ViewCompat.setOnApplyWindowInsetsListener(decorView) { _, insets ->
             if (insets.isVisible(WindowInsetsCompat.Type.systemBars())) {
                 // Barele au devenit vizibile – le ascundem din nou după un scurt delay
-                window.decorView.postDelayed({
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                }, 2000L)
+                decorView.removeCallbacks(hideSystemBars)
+                decorView.postDelayed(hideSystemBars, 2000L)
             }
             insets
         }
