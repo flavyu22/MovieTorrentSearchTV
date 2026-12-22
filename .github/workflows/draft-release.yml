@@ -19,7 +19,6 @@ jobs:
       TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
       UPDATE_MANIFEST_URL: ${{ vars.UPDATE_MANIFEST_URL }}
       UPDATE_REPOSITORY: ${{ github.repository }}
-      ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -41,7 +40,10 @@ jobs:
       - name: Restore protected signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+        # The runner context is not available in the env of a job, so the path is set here.
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       - name: Validate and build Play plus Direct releases
         run: |
           ./gradlew \
