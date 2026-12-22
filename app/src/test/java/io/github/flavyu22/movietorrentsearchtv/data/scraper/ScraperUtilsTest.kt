@@ -1,6 +1,8 @@
 package io.github.flavyu22.movietorrentsearchtv.data.scraper
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScraperUtilsTest {
@@ -97,5 +99,22 @@ class ScraperUtilsTest {
         val magnet = "magnet:?xt=urn:btih:$hash&dn=$encoded"
         assertEquals(hash, extractHashFromMagnet(magnet))
         assertEquals(title, magnetDisplayName(magnet))
+    }
+
+    @Test
+    fun programsNamedLikeFilmsAreRecognised() {
+        listOf(
+            "Avengers Doomsday (2026) 1080p AMZN WEB-DL DDP5 1 H 264-FLUX.exe",
+            "Film.2026.1080p.mkv.EXE",
+            "Film 2026.scr ",
+            "[Film 2026.msi]",
+            "Film.2026.exe.torrent",
+        ).forEach { assertTrue(it, isProgramRelease(it)) }
+        listOf(
+            "Avengers Doomsday (2026) 1080p HDCAMRip - x264 - 2.6GB.mkv",
+            "Film 2026 1080p www.site.com",
+            "The.Exe.Files.2020.1080p",
+            "Batman Begins 2005 1080p.bluray",
+        ).forEach { assertFalse(it, isProgramRelease(it)) }
     }
 }

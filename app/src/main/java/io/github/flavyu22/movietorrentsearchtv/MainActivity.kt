@@ -23,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
+import io.github.flavyu22.movietorrentsearchtv.playback.PlayerRelayActivity
 import io.github.flavyu22.movietorrentsearchtv.security.SecurityUtils
 import io.github.flavyu22.movietorrentsearchtv.tv.WatchNextPublisher
 import io.github.flavyu22.movietorrentsearchtv.ui.app.MovieTorrentApp
@@ -121,6 +122,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /** The player may have closed from its small window while the app was away. */
+    override fun onStart() {
+        super.onStart()
+        lifecycleScope.launch { PlayerRelayActivity.collectLateReport(this@MainActivity) }
     }
 
     // 6. Tratează magnet-urile primite când Activity-ul există deja (singleTask / singleTop).

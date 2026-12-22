@@ -136,6 +136,8 @@ fun NetflixHeaderButton(
     modifier: Modifier = Modifier,
     active: Boolean = false,
     icon: ImageVector? = null,
+    /** One line in a narrow pane; blank [text] leaves only the icon. */
+    compact: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -153,16 +155,25 @@ fun NetflixHeaderButton(
                 else      -> Surface2
             }
         ),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = if (compact) 10.dp else 18.dp, vertical = 8.dp),
         shape = RoundedCornerShape(10.dp),
         border = if (isFocused) null else BorderStroke(1.dp, Outline),
         elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp, 0.dp)
     ) {
         icon?.let {
             Icon(it, null, modifier = Modifier.size(20.dp), tint = if (isFocused) Color.Black else Color.White)
-            Spacer(Modifier.width(10.dp))
+            if (text.isNotEmpty()) Spacer(Modifier.width(if (compact) 6.dp else 10.dp))
         }
-        Text(text, color = if (isFocused) Color.Black else TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+        if (text.isNotEmpty()) {
+            Text(
+                text,
+                color = if (isFocused) Color.Black else TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (compact) 14.sp else 16.sp,
+                maxLines = if (compact) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

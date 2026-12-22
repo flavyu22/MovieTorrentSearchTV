@@ -614,3 +614,10 @@ private fun decodeQueryComponent(value: String): String? = runCatching {
  */
 internal fun encodeMagnetName(title: String): String =
     URLEncoder.encode(title.take(MAX_TORRENT_TITLE_CHARS), Charsets.UTF_8.name()).replace("+", "%20")
+
+// Not "com": release names often end with the address of a site.
+private val PROGRAM_FILE =
+    Regex("""(?i)\.(?:exe|scr|msi|bat|cmd|vbs|pif|lnk|ps1|jar|apk)(?:\.torrent)?[\s\])]*$""")
+
+/** A program named like a film, usually malware; never something to play. */
+internal fun isProgramRelease(title: String): Boolean = PROGRAM_FILE.containsMatchIn(title)

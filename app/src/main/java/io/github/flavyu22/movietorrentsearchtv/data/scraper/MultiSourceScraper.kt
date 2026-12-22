@@ -90,7 +90,10 @@ class MultiSourceScraper(
                     if (torrents == null) {
                         SourceSearchResult(scraper.source.name, emptyList(), "Timed out")
                     } else {
-                        SourceSearchResult(scraper.source.name, torrents)
+                        SourceSearchResult(
+                            scraper.source.name,
+                            torrents.filterNot { isProgramRelease(it.title) },
+                        )
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled

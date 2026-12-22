@@ -40,6 +40,12 @@
 - **One press erased My List or the history.** Both now ask first.
 - **The TMDB settings showed the built-in key** to anyone who opened them. The field now holds only
   a key you entered yourself; empty means the built-in one is in use.
+- **The poster on the film page was cut to a strip** when the description and the buttons left
+  little height. It is now always shown whole, and My List and Trailer share one row.
+- **Programs named like films were listed** ("….264-FLUX.exe"), usually malware. Torrents whose
+  name ends in `.exe`, `.scr`, `.msi` and the like are now left out.
+- **"Continue from" could show the old position** after a film was closed from the small
+  picture-in-picture window. The position is now collected when the app opens and before playing.
 - **Browsing skipped up to 40 films per page.** YTS and TMDB return up to 88 together, but only 48
   were shown and the next page moved on. A page now shows all of them.
 - **The wait after wrong PINs followed the clock of the TV**, so changing the date ended it or made
@@ -67,7 +73,7 @@
 - **Continue watching.** Players that report where they stopped, in the MX Player or VLC form, get a
   "Continue from 12:34 / Start over" choice, also from another torrent of the same title. It works
   after the app has closed itself: a small activity waits for the player's result. OxigenPlayer
-  reports nothing, but remembers the place itself for the same torrent.
+  up to 2.3.0 reports nothing, but remembers the place itself for the same torrent.
 - **The episode list shows what was watched** and opens on the episode to watch next.
 - **"Watch Next" on the Android TV home screen.** Up to five cards: unfinished titles, and the next
   episode once it was broadcast. A card opens the title, and continues it when a TorrServer is

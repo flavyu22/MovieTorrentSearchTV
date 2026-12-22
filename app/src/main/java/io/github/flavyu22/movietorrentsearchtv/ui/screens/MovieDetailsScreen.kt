@@ -311,7 +311,7 @@ fun MovieDetailsScreen(
     }
     val playTorrent = remember(playbackManager, movie.id, playInOtherApp) {
         { request: PlayRequest ->
-            val (link, title, file, startMs) = request
+            val (link, title, file, requestedStartMs) = request
             playbackGeneration += 1
             val generation = playbackGeneration
             playbackJob?.cancel()
@@ -325,6 +325,7 @@ fun MovieDetailsScreen(
                 isProcessingTorrserver = true
                 playbackJob = scope.launch {
                     try {
+                        PlayerRelayActivity.collectLateReport(context)
                         val result = playbackManager.resolveStream(
                             link = link,
                             title = title,
@@ -345,6 +346,8 @@ fun MovieDetailsScreen(
                         val resumeMs = itemKey?.let { key ->
                             currentProgress.firstOrNull { it.itemKey == key }?.resumePositionMs
                         }
+                        // A late report may have moved the position after the button was drawn.
+                        val startMs = requestedStartMs?.let { if (it > 0L) resumeMs ?: it else it }
                         if (result is PlaybackResult.Stream && startMs == null && resumeMs != null) {
                             resumeOffer = ResumeOffer(request, resumeMs)
                         } else if (result is PlaybackResult.Stream && itemKey != null) {
@@ -680,6 +683,7 @@ fun MovieDetailsScreen(
                                 "S$season E$episode · $position"
                             } ?: s.resumeFrom.format(position),
                             icon = Icons.Default.PlayArrow,
+                            compact = true,
                             onClick = continueWatching,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -688,38 +692,43 @@ fun MovieDetailsScreen(
                         Spacer(Modifier.height(8.dp))
                     }
 
-                    NetflixHeaderButton(
-                        text = if (isFavorite) s.removeFromMyList else s.addToMyList,
-                        icon = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                        active = isFavorite,
-                        onClick = { viewModel.toggleFavorite(movie) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (!movie.ytTrailerCode.isNullOrBlank()) {
-                        Spacer(Modifier.height(8.dp))
+                    // One row, so the poster below keeps enough height to be shown whole.
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         NetflixHeaderButton(
-                            text = s.trailer,
-                            icon = Icons.Default.PlayCircleOutline,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                movie.ytTrailerCode.let { code ->
-                                    val trailerUri = Uri.Builder()
-                                        .scheme("https")
-                                        .authority("www.youtube.com")
-                                        .path("watch")
-                                        .appendQueryParameter("v", code)
-                                        .build()
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, trailerUri))
-                                    } catch (_: ActivityNotFoundException) {
-                                        externalActionError = s.trailerUnavailable
-                                    } catch (_: SecurityException) {
-                                        externalActionError = s.trailerUnavailable
-                                    }
-                                }
+                            text = s.myList,
+                            icon = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            active = isFavorite,
+                            compact = true,
+                            onClick = { viewModel.toggleFavorite(movie) },
+                            modifier = Modifier.weight(1f).semantics {
+                                contentDescription = if (isFavorite) s.removeFromMyList else s.addToMyList
                             },
                         )
+                        if (!movie.ytTrailerCode.isNullOrBlank()) {
+                            NetflixHeaderButton(
+                                text = "",
+                                icon = Icons.Default.PlayCircleOutline,
+                                compact = true,
+                                modifier = Modifier.semantics { contentDescription = s.trailer },
+                                onClick = {
+                                    movie.ytTrailerCode.let { code ->
+                                        val trailerUri = Uri.Builder()
+                                            .scheme("https")
+                                            .authority("www.youtube.com")
+                                            .path("watch")
+                                            .appendQueryParameter("v", code)
+                                            .build()
+                                        try {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, trailerUri))
+                                        } catch (_: ActivityNotFoundException) {
+                                            externalActionError = s.trailerUnavailable
+                                        } catch (_: SecurityException) {
+                                            externalActionError = s.trailerUnavailable
+                                        }
+                                    }
+                                },
+                            )
+                        }
                     }
 
                     Spacer(Modifier.height(10.dp))
@@ -733,31 +742,38 @@ fun MovieDetailsScreen(
                     // layer for the rounded corners on every redraw of this pane. The
                     // pane background already separates the poster from the backdrop, so
                     // the stroke was pure cost.
+                    //
+                    // It keeps its own 2:3 shape: filling the leftover box cropped the artwork
+                    // to a strip whenever the description and buttons left little height.
                     Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp)),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        AsyncImage(
-                            model = posterRequest,
-                            contentDescription = movie.title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                            onError = {
-                                if (posterCandidateIndex < posterCandidates.lastIndex) {
-                                    posterCandidateIndex += 1
-                                }
-                            },
-                        )
-                        if (sharpPosterRequest != null && !sharpPosterFailed) {
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(2f / 3f)
+                                .clip(RoundedCornerShape(10.dp)),
+                        ) {
                             AsyncImage(
-                                model = sharpPosterRequest,
-                                contentDescription = null,
+                                model = posterRequest,
+                                contentDescription = movie.title,
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop,
-                                onError = { sharpPosterFailed = true },
+                                onError = {
+                                    if (posterCandidateIndex < posterCandidates.lastIndex) {
+                                        posterCandidateIndex += 1
+                                    }
+                                },
                             )
+                            if (sharpPosterRequest != null && !sharpPosterFailed) {
+                                AsyncImage(
+                                    model = sharpPosterRequest,
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                    onError = { sharpPosterFailed = true },
+                                )
+                            }
                         }
                     }
                 }
